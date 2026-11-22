@@ -5,14 +5,14 @@
       "count": 831,
       "cutoff": null,
       "execution_status": "complete",
-      "observed_at": "2026-11-21T10:30:53.271792Z"
+      "observed_at": "2026-11-22T11:11:14.657598Z"
     },
     "codex": {
       "conflicted_sessions": 0,
       "count": 2235,
-      "cutoff": "2026-11-21T10:19:38.609317Z",
+      "cutoff": "2026-11-22T10:58:31.533238Z",
       "execution_status": "complete",
-      "observed_at": "2026-11-21T10:30:53.271792Z"
+      "observed_at": "2026-11-22T11:11:14.657598Z"
     }
   },
   "artifact": "tokenometer.public.aggregate.v1",
@@ -2638,23 +2638,23 @@
       "total": 8587533
     },
     {
-      "cache_read": 633612800,
+      "cache_read": 729345024,
       "cache_write": 0,
       "date": "2026-11-21",
-      "events": 2672,
-      "fresh_input": 5611639,
-      "output": 573721,
+      "events": 3134,
+      "fresh_input": 7584291,
+      "output": 691743,
       "platform": "codex",
-      "total": 639798160
+      "total": 737621058
     }
   ],
-  "events": 308017,
+  "events": 308479,
   "first_recorded_date": "2026-04-03",
-  "generated_at": "2026-11-21T10:42:03.447666Z",
+  "generated_at": "2026-11-22T11:23:23.361514Z",
   "history_audit": {
     "antigravity": {
-      "retained_events_not_in_latest": 24038,
-      "retained_tokens_not_in_latest": 2932291897
+      "retained_events_not_in_latest": 24272,
+      "retained_tokens_not_in_latest": 2961699819
     },
     "codex": {
       "retained_events_not_in_latest": 0,
@@ -2669,8 +2669,8 @@
       "execution_status": "partial",
       "label": "Antigravity",
       "last_successful_cutoff": "2026-11-19T09:06:19.865134Z",
-      "latest_capture_completed_at": "2026-11-21T10:30:58.338456Z",
-      "latest_cutoff": "2026-11-21T10:19:38.609317Z",
+      "latest_capture_completed_at": "2026-11-22T11:11:20.825590Z",
+      "latest_cutoff": "2026-11-22T10:58:31.533238Z",
       "source_errors": 1,
       "totals": {
         "cache_read": 5592773526,
@@ -2683,19 +2683,19 @@
     },
     "codex": {
       "coverage_status": "partial",
-      "events": 252239,
+      "events": 252701,
       "execution_status": "complete",
       "label": "Codex",
-      "last_successful_cutoff": "2026-11-21T10:19:38.609317Z",
-      "latest_capture_completed_at": "2026-11-21T10:30:58.338456Z",
-      "latest_cutoff": "2026-11-21T10:19:38.609317Z",
+      "last_successful_cutoff": "2026-11-22T10:58:31.533238Z",
+      "latest_capture_completed_at": "2026-11-22T11:11:20.825590Z",
+      "latest_cutoff": "2026-11-22T10:58:31.533238Z",
       "source_errors": 0,
       "totals": {
-        "cache_read": 37123772160,
+        "cache_read": 37219504384,
         "cache_write": 0,
-        "fresh_input": 1058284366,
-        "output": 144341396,
-        "total": 38326397922
+        "fresh_input": 1060257018,
+        "output": 144459418,
+        "total": 38424220820
       },
       "undated_events": 0
     }
@@ -2704,11 +2704,11 @@
     "conflicted_events": 0,
     "coverage_status": "partial",
     "dated_totals": {
-      "cache_read": 42109868758,
+      "cache_read": 42205600982,
       "cache_write": 0,
-      "fresh_input": 1578985140,
-      "output": 173739828,
-      "total": 43862593726
+      "fresh_input": 1580957792,
+      "output": 173857850,
+      "total": 43960416624
     },
     "historical_account_completeness": "unknown",
     "note": "Recorded local history. Some history may be missing. Reused context is included; reasoning is part of output.",
@@ -2733,10 +2733,10 @@
   "timezone": "UTC",
   "title": "AI mileage",
   "totals": {
-    "cache_read": 42716545686,
+    "cache_read": 42812277910,
     "cache_write": 0,
-    "fresh_input": 1658713990,
-    "output": 177064345,
-    "total": 44552324021
+    "fresh_input": 1660686642,
+    "output": 177182367,
+    "total": 44650146919
   }
 }
