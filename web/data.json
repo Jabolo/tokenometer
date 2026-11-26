@@ -5,14 +5,14 @@
       "count": 834,
       "cutoff": null,
       "execution_status": "complete",
-      "observed_at": "2026-11-25T08:37:41.811788Z"
+      "observed_at": "2026-11-26T12:13:39.142463Z"
     },
     "codex": {
       "conflicted_sessions": 0,
       "count": 2235,
-      "cutoff": "2026-11-25T08:26:42.460307Z",
+      "cutoff": "2026-11-26T09:19:58.071662Z",
       "execution_status": "complete",
-      "observed_at": "2026-11-25T08:37:41.811788Z"
+      "observed_at": "2026-11-26T12:13:39.142463Z"
     }
   },
   "artifact": "tokenometer.public.aggregate.v1",
@@ -2690,7 +2690,7 @@
   ],
   "events": 309367,
   "first_recorded_date": "2026-04-03",
-  "generated_at": "2026-11-25T08:46:38.556675Z",
+  "generated_at": "2026-11-26T12:23:21.354357Z",
   "history_audit": {
     "antigravity": {
       "retained_events_not_in_latest": 24454,
@@ -2709,8 +2709,8 @@
       "execution_status": "partial",
       "label": "Antigravity",
       "last_successful_cutoff": "2026-11-19T09:06:19.865134Z",
-      "latest_capture_completed_at": "2026-11-25T08:37:46.446319Z",
-      "latest_cutoff": "2026-11-25T08:26:42.460307Z",
+      "latest_capture_completed_at": "2026-11-26T12:13:45.259973Z",
+      "latest_cutoff": "2026-11-26T09:19:58.071662Z",
       "source_errors": 1,
       "totals": {
         "cache_read": 5650217336,
@@ -2726,9 +2726,9 @@
       "events": 253120,
       "execution_status": "complete",
       "label": "Codex",
-      "last_successful_cutoff": "2026-11-25T08:26:42.460307Z",
-      "latest_capture_completed_at": "2026-11-25T08:37:46.446319Z",
-      "latest_cutoff": "2026-11-25T08:26:42.460307Z",
+      "last_successful_cutoff": "2026-11-26T09:19:58.071662Z",
+      "latest_capture_completed_at": "2026-11-26T12:13:45.259973Z",
+      "latest_cutoff": "2026-11-26T09:19:58.071662Z",
       "source_errors": 0,
       "totals": {
         "cache_read": 37287554432,
