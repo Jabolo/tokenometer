@@ -5,14 +5,14 @@
       "count": 866,
       "cutoff": null,
       "execution_status": "complete",
-      "observed_at": "2026-12-10T08:31:52.515715Z"
+      "observed_at": "2026-12-11T08:56:28.340580Z"
     },
     "codex": {
       "conflicted_sessions": 0,
-      "count": 2589,
-      "cutoff": "2026-12-10T08:19:28.462529Z",
+      "count": 2595,
+      "cutoff": "2026-12-11T08:43:37.792646Z",
       "execution_status": "complete",
-      "observed_at": "2026-12-10T08:31:52.515715Z"
+      "observed_at": "2026-12-11T08:56:28.340580Z"
     }
   },
   "artifact": "tokenometer.public.aggregate.v1",
@@ -2916,11 +2916,31 @@
       "output": 172522,
       "platform": "codex",
       "total": 48459138
+    },
+    {
+      "cache_read": 194258816,
+      "cache_write": 0,
+      "date": "2026-12-10",
+      "events": 801,
+      "fresh_input": 2645106,
+      "output": 352560,
+      "platform": "codex",
+      "total": 197256482
+    },
+    {
+      "cache_read": 7040,
+      "cache_write": 0,
+      "date": "2026-12-11",
+      "events": 1,
+      "fresh_input": 74045,
+      "output": 471,
+      "platform": "codex",
+      "total": 81556
     }
   ],
-  "events": 368773,
+  "events": 369577,
   "first_recorded_date": "2026-04-03",
-  "generated_at": "2026-12-10T08:43:10.058953Z",
+  "generated_at": "2026-12-11T09:09:08.986501Z",
   "history_audit": {
     "antigravity": {
       "retained_events_not_in_latest": 24454,
@@ -2931,41 +2951,41 @@
       "retained_tokens_not_in_latest": 0
     }
   },
-  "last_recorded_date": "2026-12-09",
+  "last_recorded_date": "2026-12-11",
   "providers": {
     "antigravity": {
       "coverage_status": "partial",
-      "events": 57591,
+      "events": 57593,
       "execution_status": "partial",
       "label": "Antigravity",
       "last_successful_cutoff": "2026-11-19T09:06:19.865134Z",
-      "latest_capture_completed_at": "2026-12-10T08:31:57.753697Z",
-      "latest_cutoff": "2026-12-10T08:19:28.462529Z",
+      "latest_capture_completed_at": "2026-12-11T08:56:34.011707Z",
+      "latest_cutoff": "2026-12-11T08:43:37.792646Z",
       "source_errors": 1,
       "totals": {
-        "cache_read": 5792411296,
+        "cache_read": 5792528016,
         "cache_write": 0,
-        "fresh_input": 613985179,
-        "output": 34288636,
-        "total": 6440685111
+        "fresh_input": 614107465,
+        "output": 34289716,
+        "total": 6440925197
       },
-      "undated_events": 6991
+      "undated_events": 6993
     },
     "codex": {
       "coverage_status": "partial",
-      "events": 311182,
+      "events": 311984,
       "execution_status": "complete",
       "label": "Codex",
-      "last_successful_cutoff": "2026-12-10T08:19:28.462529Z",
-      "latest_capture_completed_at": "2026-12-10T08:31:57.753697Z",
-      "latest_cutoff": "2026-12-10T08:19:28.462529Z",
+      "last_successful_cutoff": "2026-12-11T08:43:37.792646Z",
+      "latest_capture_completed_at": "2026-12-11T08:56:34.011707Z",
+      "latest_cutoff": "2026-12-11T08:43:37.792646Z",
       "source_errors": 0,
       "totals": {
-        "cache_read": 50688844672,
+        "cache_read": 50883110528,
         "cache_write": 0,
-        "fresh_input": 1253565730,
-        "output": 164481644,
-        "total": 52106892046
+        "fresh_input": 1256284881,
+        "output": 164834675,
+        "total": 52304230084
       },
       "undated_events": 0
     }
@@ -2974,25 +2994,25 @@
     "conflicted_events": 0,
     "coverage_status": "partial",
     "dated_totals": {
-      "cache_read": 55874429060,
+      "cache_read": 56068694916,
       "cache_write": 0,
-      "fresh_input": 1787816699,
-      "output": 195444857,
-      "total": 57857690616
+      "fresh_input": 1790535850,
+      "output": 195797888,
+      "total": 58055028654
     },
     "historical_account_completeness": "unknown",
     "note": "Recorded local history. Some history may be missing. Reused context is included; reasoning is part of output.",
     "source_errors": 1,
-    "undated_events": 6991,
+    "undated_events": 6993,
     "undated_totals": {
-      "cache_read": 606826908,
+      "cache_read": 606943628,
       "cache_write": 0,
-      "fresh_input": 79734210,
-      "output": 3325423,
-      "total": 689886541
+      "fresh_input": 79856496,
+      "output": 3326503,
+      "total": 690126627
     }
   },
-  "recorded_active_days": 177,
+  "recorded_active_days": 179,
   "schema_version": 1,
   "supplemental_daily": [
     {
@@ -3003,10 +3023,10 @@
   "timezone": "UTC",
   "title": "AI mileage",
   "totals": {
-    "cache_read": 56481255968,
+    "cache_read": 56675638544,
     "cache_write": 0,
-    "fresh_input": 1867550909,
-    "output": 198770280,
-    "total": 58547577157
+    "fresh_input": 1870392346,
+    "output": 199124391,
+    "total": 58745155281
   }
 }
