@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import subprocess
+import tempfile
 import json
 import os
 from pathlib import Path
@@ -78,6 +81,90 @@ def scheduled_recovery() -> bool:
     return recovery_needed(attempts, sha=sha, current_run=current)
 
 
+def verify_writer(root: Path, sha: str, policy: str) -> int:
+    """Authorize a bounded chain from an externally approved revision.
+
+    The deploy job owns the policy. Git signs both the tree and the parent.
+    Every intervening commit must be a signed, regular aggregate change.
+    This gate does not approve data quality or protect the Git ref itself.
+    """
+    from .release_guard import MAX_FILE_BYTES, validate_aggregate_file
+
+    match = re.fullmatch(
+        r"v1 ([0-9a-f]{40}) ([1-9][0-9]{0,2}) ([1-9][0-9]{9}) ssh-ed25519 ([A-Za-z0-9+/]{68})",
+        policy,
+    )
+    if not match or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise PublicationError("writer_policy_invalid")
+    anchor, count, expires, key = match.groups()
+    if (int(count) > 168 or int(expires) <= time.time()
+            or not base64.b64decode(key, validate=True).startswith(
+                b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")):
+        raise PublicationError("writer_policy_inactive")
+    if sha == anchor:
+        raise PublicationError("writer_update_missing")
+
+    def git(*args: str) -> bytes:
+        try:
+            return subprocess.run(
+                ["git", "--no-replace-objects", *args], cwd=root, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10,
+                env={k: v for k, v in os.environ.items() if k not in {"GH_TOKEN", "MILEAGE_WRITER_POLICY"}},
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            raise PublicationError("writer_verification_failed") from None
+
+    if (git("rev-parse", "--verify", "HEAD").strip() != sha.encode()
+            or git("status", "--porcelain", "--untracked-files=all", "--ignored", "--", "web")):
+        raise PublicationError("writer_checkout_mismatch")
+    with tempfile.TemporaryDirectory() as folder:
+        allowed = Path(folder).resolve() / "allowed"
+        allowed.write_text(f"publisher ssh-ed25519 {key}\n", encoding="ascii")
+        revision = sha
+        for depth in range(1, int(count) + 1):
+            headers = git("cat-file", "commit", revision).split(b"\n\n", 1)[0].splitlines()
+            parents = [line[7:] for line in headers if line.startswith(b"parent ")]
+            signatures = [line for line in headers if line.startswith(b"gpgsig")]
+            if (len(parents) != 1 or not re.fullmatch(b"[0-9a-f]{40}", parents[0])
+                    or signatures != [b"gpgsig -----BEGIN SSH SIGNATURE-----"]):
+                raise PublicationError("writer_history_invalid")
+            parent = parents[0].decode("ascii")
+            git("-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={allowed}",
+                "-c", "gpg.minTrustLevel=fully", "verify-commit", revision)
+            change = git("diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames",
+                         "--no-commit-id", "-z", parent, revision)
+            if not re.fullmatch(rb":100644 100644 [0-9a-f]{40} [0-9a-f]{40} M\x00web/data\.json\x00", change):
+                raise PublicationError("writer_scope_invalid")
+            blob = revision + ":web/data.json"
+            if int(git("cat-file", "-s", blob)) > MAX_FILE_BYTES:
+                raise PublicationError("writer_aggregate_too_large")
+            candidate = allowed.with_name("data.json")
+            candidate.write_bytes(git("cat-file", "blob", blob))
+            validate_aggregate_file(candidate)
+            if parent == anchor:
+                break
+            revision = parent
+        else:
+            raise PublicationError("writer_anchor_missing")
+    validate_aggregate_file(root / "web/data.json")
+    if (git("show", sha + ":web/data.json") != (root / "web/data.json").read_bytes()
+            or git("rev-parse", "--verify", "HEAD").strip() != sha.encode()
+            or int(expires) <= time.time()):
+        raise PublicationError("writer_checkout_mismatch")
+    return depth
+
+
+def authorize_upload(root: Path) -> int:
+    repo, sha = workflow_context()
+    if (repo != "Jabolo/tokenometer" or os.environ.get("GITHUB_REF") != "refs/heads/main"
+            or os.environ.get("GITHUB_EVENT_NAME") not in {"push", "workflow_dispatch", "schedule"}):
+        raise PublicationError("writer_route_invalid")
+    depth = verify_writer(root, sha, os.environ.get("MILEAGE_WRITER_POLICY", ""))
+    if not current_main():
+        raise PublicationError("writer_superseded")
+    return depth
+
+
 def _public_get(path: str) -> tuple[int, object, bytes]:
     request = Request(PRODUCTION + path, headers={"Cache-Control": "no-cache",
                                                 "User-Agent": "tokenometer-publication"})
@@ -111,11 +198,14 @@ def verify_production(root: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("recovery-needed", "current-main", "verify"))
+    parser.add_argument("command", choices=("recovery-needed", "current-main", "authorize-upload", "verify"))
     parser.add_argument("--root", type=Path, default=Path("."))
     args = parser.parse_args()
     try:
-        if args.command in {"recovery-needed", "current-main"}:
+        if args.command == "authorize-upload":
+            depth = authorize_upload(args.root)
+            print(f"Verified aggregate writer at update {depth}")
+        elif args.command in {"recovery-needed", "current-main"}:
             needed = scheduled_recovery() if args.command == "recovery-needed" else current_main()
             key = "needed" if args.command == "recovery-needed" else "current"
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
