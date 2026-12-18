@@ -912,6 +912,10 @@ def ledger_snapshot(ledger_path: Path, timezone: str = "Europe/Warsaw", reports=
                     key=lambda item: (source_coverage._instant(item[0]['cutoff']),
                                       source_coverage._instant(item[0]['completed_at'])))
             latest = _provider_scope(latest_run, provider, latest_data)
+            if coverage_rows is not None and any(
+                    _provider_coverage_status(data['stats'], data['warnings']) != 'qualified'
+                    for run, data in rows if run['run_id'] in current_ids):
+                latest['coverage_status'] = 'partial'
             # A full capture can lose source visibility without losing trusted
             # ledger history. Compare identities, never snapshot token totals.
             visible = {row[0] for run_id in current_ids for row in connection.execute(
@@ -1023,6 +1027,8 @@ def ledger_snapshot(ledger_path: Path, timezone: str = "Europe/Warsaw", reports=
         }
         from .agents import snapshot as agent_snapshot
         result['agents'] = agent_snapshot(connection)
+        if coverage_rows is not None:
+            source_coverage.agent_freshness(connection, coverage_rows, result['agents'])
         if supplemental:
             result['supplemental_daily'] = supplemental
         connection.execute("COMMIT")

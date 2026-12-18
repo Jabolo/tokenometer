@@ -30,7 +30,17 @@ class SourceTests(unittest.TestCase):
         self.addCleanup(clock.stop)
         self.as_of = '2026-11-02T00:00:00Z'
 
+    def inventory(self, provider, roots=1):
+        if provider == 'codex':
+            return dict(roots_supplied=roots, files_read=roots, files_discovered=roots,
+                        missing_sources=0, source_inventory=dict(roots_supplied=roots,
+                        jsonl_files_read=roots, jsonl_files_discovered=roots, missing_sources=0))
+        return dict(metadata_incomplete=1, missing_sources=[], source_inventory=dict(
+            roots_supplied=roots, roots_present=roots, roots_missing=0, roots_with_candidates=roots,
+            databases_read=roots, sqlite_candidates=roots))
+
     def run_for(self, source, events, **kwargs):
+        kwargs.setdefault('provider_stats', {source.provider: self.inventory(source.provider)})
         return make_run(self.root / 'runs', events, providers=(source.provider,),
                         source_path='/example/b' if source == self.other else '/example/a', **kwargs)
 
@@ -45,6 +55,43 @@ class SourceTests(unittest.TestCase):
 
     def requirements(self, required, through=CUTOFF, offline=()):
         return dict(required=required, as_of=self.as_of, through=through.isoformat(), offline_hosts=offline)
+
+    def test_complete_delivery_keeps_partial_antigravity_quality(self):
+        run = make_run(self.root / 'runs', [event(), antigravity_event('entry', ['2026-10-20T15:00:00Z'])],
+                       providers=('codex', 'antigravity'), source_path='/example/a',
+                       provider_stats={p: self.inventory(p) for p in ('codex', 'antigravity')})
+        bound = self.bind(self.mac, 1, run)
+        key = next(iter(bound))
+        bound[key] += self.bind(self.ag, 1, run)[key]
+        ledger.ingest_runs(self.db, [run], source_checkpoints=bound)
+        req = self.requirements({self.mac: 1, self.ag: 1})
+        self.assertTrue(admission(self.db, **req)['eligible'])
+        snapshot = ledger.ledger_snapshot(self.db, source_requirements=req)
+        self.assertEqual(snapshot['providers']['antigravity']['coverage_status'], 'partial')
+        self.assertEqual(snapshot['providers']['codex']['coverage_status'], 'qualified')
+
+    def test_incomplete_or_contradictory_inventory_holds(self):
+        for seq, stats in enumerate(({}, dict(self.inventory('codex'), files_discovered=2),
+                                     self.inventory('codex', 2)), 1):
+            self.ingest(self.mac, seq, [event()], provider_stats={'codex': stats})
+            self.assertIn('incomplete source', admission(self.db, **self.requirements({self.mac: seq}))['gaps'])
+
+    def test_agent_success_on_other_host_does_not_mask_failed_read(self):
+        from tokenometer import agents
+        from tests.test_agents import envelope, record
+        for source, seq, offset, status in [(self.mac, 1, 0, 'complete'), (self.mac, 2, 1, 'partial'),
+                                             (self.nas, 1, 2, 'complete')]:
+            run = self.ingest(source, seq, [event()], cutoff=CUTOFF+timedelta(hours=offset))
+            rid = next(iter(self.bind(source, seq, run)))
+            stamp = (CUTOFF+timedelta(hours=offset)).isoformat().replace('+00:00', 'Z')
+            with closing(sqlite3.connect(self.db)) as db, db:
+                agents.ingest(db, rid, envelope(status, [record('child', 'parent')] if offset == 0 else [],
+                                               cutoff=stamp, observed=stamp))
+        req = self.requirements({self.mac: 2, self.nas: 1})
+        agents = ledger.ledger_snapshot(self.db, source_requirements=req)['agents']['codex']
+        self.assertEqual(agents['execution_status'], 'partial')
+        self.assertEqual(agents['count'], 1)
+        self.assertEqual(agents['observed_at'], '2026-10-24T12:00:00Z')
 
     def test_existing_ledger_has_no_implicit_source_or_receipt(self):
         run = self.run_for(self.mac, [event()])
@@ -180,7 +227,7 @@ class SourceTests(unittest.TestCase):
     def test_multiple_roots_bind_atomically_and_cannot_partially_replace_a_group(self):
         from tokenometer.capture import persist_run
         from tokenometer.models import CollectionResult
-        run = persist_run(self.root / 'runs', [event()], {'codex': CollectionResult(stats={'errors': 0})},
+        run = persist_run(self.root / 'runs', [event()], {'codex': CollectionResult(stats={'errors': 0, **self.inventory('codex', 2)})},
                           CUTOFF, None, 'UTC', '2026-10-22T12:00:00Z',
                           {'codex': [Path('/example/a'), Path('/example/b')]}, {})
         first = self.bind(self.mac, 1, run)

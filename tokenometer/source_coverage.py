@@ -56,12 +56,63 @@ def registered(db):
     return True
 
 
-def _complete(collection, provider):
+def _complete(collection, provider, roots):
+    """Transport completeness is separate from historical metadata quality."""
     data = collection['providers'][provider]
-    return (collection.get('execution_status') == 'complete'
-            and collection.get('coverage_status') == 'qualified'
-            and data.get('warnings') == []
-            and ledger._provider_coverage_status(data['stats'], data['warnings']) == 'qualified')
+    stats = data['stats']
+    inv = stats.get('source_inventory')
+    if not isinstance(inv, dict) or not isinstance(roots, list) or not roots:
+        return False
+    read, found = ledger._provider_file_counts(provider, stats)
+    if (collection.get('execution_status') != 'complete'
+            or collection['reconciliation'].get('conflicting_keys', 0)
+            or data.get('warnings') != [] or ledger._safe_count(stats.get('errors')) != 0
+            or read is None or read != found or not found
+            or ledger._safe_count(inv.get('roots_supplied')) != len(roots)
+            or len(set(roots)) != len(roots)
+            or any(stats.get(k) for k in ('read_errors', 'schema_errors', 'discovery_errors',
+                 'malformed_records', 'conflicting_events_excluded', 'conflicts', 'resets'))):
+        return False
+    if provider == 'codex':
+        return (ledger._provider_coverage_status(stats, []) == 'qualified'
+                and ledger._safe_count(stats.get('roots_supplied')) == len(roots)
+                and ledger._safe_count(stats.get('missing_sources')) == 0
+                and ledger._safe_count(inv.get('missing_sources')) == 0
+                and ledger._safe_count(inv.get('jsonl_files_read')) == read
+                and ledger._safe_count(inv.get('jsonl_files_discovered')) == found)
+    # Antigravity always declares metadata_incomplete. Counters may have
+    # unknown optional fields or dates even after a complete database read.
+    # Keep those flags on the snapshot and never infer historical completeness.
+    return (stats.get('missing_sources') == []
+            and ledger._safe_count(inv.get('roots_present')) == len(roots)
+            and ledger._safe_count(inv.get('roots_missing')) == 0
+            and ledger._safe_count(inv.get('roots_with_candidates')) == len(roots)
+            and not stats.get('failure_diagnostics') and not stats.get('conflicting_identity_groups')
+            and not stats.get('timestamp_conflict_events') and not stats.get('incomplete'))
+
+
+def agent_freshness(db, rows, summary):
+    """Keep global deduplicated counts. Report the oldest usable source read."""
+    for provider, result in summary.items():
+        required = [row for row in rows if row['source'].provider == provider]
+        if not required or result['count'] is None:
+            continue
+        good = []
+        for row in required:
+            source = row['source']
+            latest = db.execute("""
+                SELECT c.run_id, a.observed_at_utc, a.cutoff_utc
+                  FROM source_checkpoints c JOIN agent_runs a USING(run_id,provider)
+                 WHERE c.host=? AND c.provider=? AND c.source=? AND a.execution_status='complete'
+                 ORDER BY c.seq DESC LIMIT 1""", (source.host, provider, source.source)).fetchone()
+            if not latest or latest[0] != row['run_id'] or row['status'] != 'complete':
+                result['execution_status'] = 'partial'
+            if latest:
+                good.append(latest)
+        if good:
+            result['observed_at'] = min((v[1] for v in good), key=_instant)
+            if provider == 'codex':
+                result['cutoff'] = min((v[2] for v in good), key=_instant)
 
 
 def register(db, runs, checkpoints):
@@ -200,8 +251,8 @@ def inspect(db, *, required, as_of, through, offline_hosts=()):
                 'received_at': None, 'run_id': None, 'status': 'unknown'} for s in required}
     gaps = set()
     if registered(db):
-        for host, provider, root, seq, received, run_id, metadata in db.execute("""
-            SELECT host,provider,source,seq,received,run_id,collection_json
+        for host, provider, root, seq, received, run_id, metadata, inventory in db.execute("""
+            SELECT host,provider,source,seq,received,run_id,collection_json,source_inventory_json
               FROM source_checkpoints LEFT JOIN capture_runs USING(run_id)
              ORDER BY host,provider,source,seq"""):
             source = Source(host, provider, root)
@@ -218,7 +269,7 @@ def inspect(db, *, required, as_of, through, offline_hosts=()):
                 raise ledger.LedgerIntegrityError('Inconsistent source timing')
             if _instant(received) > now:
                 gaps.add('future receipt')
-            if _complete(collection, provider):
+            if _complete(collection, provider, json.loads(inventory).get(provider)):
                 row.update(last_complete_sequence=seq, cutoff=cutoff, received_at=received, run_id=run_id)
         # Earlier ledgers lack host bindings. A root retained from those
         # captures still needs explicit inventory coverage. Matching its
