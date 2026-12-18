@@ -56,6 +56,28 @@ def registered(db):
     return True
 
 
+def _codex_transport(stats, warnings):
+    """Only trusted, manifest-verified collectors can attest to physical order."""
+    if warnings == []:
+        return (not stats.get('legacy_events_suppressed_modern_overlap')
+                and ledger._provider_coverage_status(stats, []) == 'qualified')
+    if (warnings != ['codex_legacy_modern_overlap'] or stats.get('warnings') != warnings
+            or stats.get('status') != 'partial' or stats.get('incomplete') is not True):
+        return False
+    pairs = ledger._safe_count(stats.get('ordered_response_snapshot_pairs'))
+    if not pairs or any(ledger._safe_count(stats.get(key)) != pairs for key in (
+            'events', 'modern_records_seen', 'modern_events', 'legacy_snapshots_seen',
+            'legacy_events', 'legacy_events_suppressed_modern_overlap')):
+        return False
+    return (ledger._provider_coverage_status({**stats, 'incomplete': False}, []) == 'qualified'
+            and not stats.get('modern_missing_fields')
+            and all(ledger._safe_count(stats.get(key)) == 0 for key in (
+                'legacy_events_emitted', 'legacy_resets', 'legacy_mismatches',
+                'legacy_baseline_exclusions', 'legacy_missing_counter_snapshots',
+                'modern_records_missing_response_id', 'files_missing_session_metadata',
+                'future_records', 'legacy_future_snapshots', 'undated_records', 'duplicates')))
+
+
 def _complete(collection, provider, roots):
     """Transport completeness is separate from historical metadata quality."""
     data = collection['providers'][provider]
@@ -66,7 +88,7 @@ def _complete(collection, provider, roots):
     read, found = ledger._provider_file_counts(provider, stats)
     if (collection.get('execution_status') != 'complete'
             or collection['reconciliation'].get('conflicting_keys', 0)
-            or data.get('warnings') != [] or ledger._safe_count(stats.get('errors')) != 0
+            or ledger._safe_count(stats.get('errors')) != 0
             or read is None or read != found or not found
             or ledger._safe_count(inv.get('roots_supplied')) != len(roots)
             or len(set(roots)) != len(roots)
@@ -74,7 +96,7 @@ def _complete(collection, provider, roots):
                  'malformed_records', 'conflicting_events_excluded', 'conflicts', 'resets'))):
         return False
     if provider == 'codex':
-        return (ledger._provider_coverage_status(stats, []) == 'qualified'
+        return (_codex_transport(stats, data.get('warnings'))
                 and ledger._safe_count(stats.get('roots_supplied')) == len(roots)
                 and ledger._safe_count(stats.get('missing_sources')) == 0
                 and ledger._safe_count(inv.get('missing_sources')) == 0
@@ -83,7 +105,7 @@ def _complete(collection, provider, roots):
     # Antigravity always declares metadata_incomplete. Counters may have
     # unknown optional fields or dates even after a complete database read.
     # Keep those flags on the snapshot and never infer historical completeness.
-    return (stats.get('missing_sources') == []
+    return (data.get('warnings') == [] and stats.get('missing_sources') == []
             and ledger._safe_count(inv.get('roots_present')) == len(roots)
             and ledger._safe_count(inv.get('roots_missing')) == 0
             and ledger._safe_count(inv.get('roots_with_candidates')) == len(roots)

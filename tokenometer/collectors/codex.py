@@ -51,6 +51,8 @@ class _SessionFile:
     parent_id: str | None = None
     child_hint: bool = False
     meta_seen: bool = False
+    metadata_index: int | None = None
+    ambiguous_stream: bool = False
     turn_models: dict[str, str] = field(default_factory=dict)
     modern: list[dict[str, Any]] = field(default_factory=list)
     legacy: list[dict[str, Any]] = field(default_factory=list)
@@ -318,6 +320,9 @@ def _scan_file(path: Path, area: str) -> _SessionFile:
                     timestamp = _parse_timestamp(payload.get("timestamp"))
 
                 if kind == "session_meta":
+                    if scanned.metadata_index is not None:
+                        scanned.ambiguous_stream = True
+                    scanned.metadata_index = line_no - 1
                     source = payload.get("source")
                     subagent = source.get("subagent") if isinstance(source, dict) else None
                     thread_spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
@@ -366,6 +371,11 @@ def _scan_file(path: Path, area: str) -> _SessionFile:
                     if turn_id and isinstance(model, str) and model:
                         scanned.turn_models[turn_id] = model
                     continue
+
+                if kind == "token_usage_record" or (kind == "event_msg" and payload.get("type") == "token_count"):
+                    for envelope in (obj, payload):
+                        if "thread_id" in envelope and envelope["thread_id"] != scanned.thread_id:
+                            scanned.ambiguous_stream = True
 
                 if kind == "token_usage_record":
                     usage = payload.get("usage")
@@ -456,6 +466,39 @@ def _event_for_usage(
         source_kind=source_kind,
         counter_receipt=counter_receipt,
     )
+
+
+def _paired_streams(files: Sequence[_SessionFile], cutoff: datetime) -> bool:
+    """Check physical order independently of timestamp-based suppression.
+
+    Only a full, unambiguous response/snapshot stream qualifies. A delayed
+    snapshot may follow its response but cannot cross the next response.
+    """
+    owners = set()
+    for item in files:
+        if (not item.thread_id or item.thread_id in owners or item.child_hint
+                or item.parent_id or item.ambiguous_stream or item.metadata_index is None
+                or not item.modern or len(item.modern) != len(item.legacy)):
+            return False
+        owners.add(item.thread_id)
+        previous = item.metadata_index
+        prior_time = None
+        cumulative = dict.fromkeys(_FIELDS, 0)
+        for response, snapshot in zip(item.modern, item.legacy):
+            start, end = response["timestamp"], snapshot["timestamp"]
+            first, last = response["source_ref"]["index"], snapshot["source_ref"]["index"]
+            usage = response["usage"]
+            if (not response["response_id"] or response["owner"] != item.thread_id
+                    or not previous < first < last or start is None or end is None
+                    or not start <= end <= cutoff or (prior_time is not None and prior_time >= start)
+                    or not _all_known(usage) or usage != snapshot["last"]):
+                return False
+            for key in _FIELDS:
+                cumulative[key] += usage[key]
+            if cumulative != snapshot["total"]:
+                return False
+            previous, prior_time = last, end
+    return True
 
 
 def collect(roots: Sequence[Path], cutoff: datetime, cache: Path | None = None) -> CollectionResult:
@@ -907,6 +950,13 @@ def collect(roots: Sequence[Path], cutoff: datetime, cache: Path | None = None) 
             warning_codes.append(code)
     if modern_missing_fields:
         warning_codes.append("codex_missing_usage_fields")
+    # A transport diagnostic only. Never change emitted events, the overlap
+    # warning, the suppressed upper bound or the historical coverage status.
+    if (warning_codes == ["codex_legacy_modern_overlap"] and not error_count
+            and 0 < len(events) == counters["modern_records_seen"] == counters["modern_events"]
+            == counters["legacy_snapshots_seen"] == counters["legacy_events_suppressed_modern_overlap"]
+            and _paired_streams(scanned_files, cutoff)):
+        counters["ordered_response_snapshot_pairs"] = len(events)
     stats: dict[str, Any] = dict(counters)
     stats.update({
         "platform": "codex",

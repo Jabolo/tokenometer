@@ -332,3 +332,20 @@ source reference alone is not proof of identity because rows and databases can
 be replaced. Do not automatically merge or delete accepted historical events.
 Assess this separately with retained evidence, source identity/version semantics
 and explicit ambiguity handling before any incremental collector is enabled.
+
+### Paired Codex records in a full private capture
+
+A response may be followed by a delayed cumulative snapshot. For private
+delivery checks, the collector can record an ordered pair count when every
+session in the capture has one root file with one header, unique response
+IDs, alternating records and nonoverlapping time intervals. Every last-turn
+vector must equal all six response counters. Every cumulative vector must
+equal the running sum from zero. The normal overlap diagnostic must be the
+only warning. Missing, inconsistent or older proof leaves this warning
+blocking delivery. Verify collector provenance and the capture manifest
+before trusting these diagnostics.
+
+This only establishes transport completeness for the observed inventory.
+The snapshot stays suppressed. Historical coverage stays partial, the
+warning stays visible and the upper bound remains excluded from usage.
+Independent identity, freshness, privacy and publication checks still apply.

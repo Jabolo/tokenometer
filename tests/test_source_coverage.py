@@ -56,6 +56,69 @@ class SourceTests(unittest.TestCase):
     def requirements(self, required, through=CUTOFF, offline=()):
         return dict(required=required, as_of=self.as_of, through=through.isoformat(), offline_hosts=offline)
 
+    def paired_rows(self):
+        from tests.test_codex import meta, modern, legacy, usage
+        values = list(usage().values())
+        return [meta('session'), modern('a'),
+                legacy('2026-10-20T00:00:01Z', 2, values, values),
+                modern('b', timestamp='2026-10-20T00:00:02Z'),
+                legacy('2026-10-20T00:00:03Z', 4, [2*x for x in values], values)]
+
+    def collect_rows(self, rows):
+        from tests.test_codex import collect, write_jsonl
+        write_jsonl(self.root / 'sessions' / 'a.jsonl', rows)
+        return collect([self.root], CUTOFF)
+
+    def test_ordered_pairs_only_qualify_delivery(self):
+        result = self.collect_rows(self.paired_rows())
+        self.assertEqual(result.stats['ordered_response_snapshot_pairs'], 2)
+        self.assertEqual(len(result.events), 2)
+        self.assertEqual(result.warnings, ['codex_legacy_modern_overlap'])
+        run = self.run_for(self.mac, result.events, provider_stats={'codex': result.stats},
+                           warnings={'codex': result.warnings})
+        ledger.ingest_runs(self.db, [run], source_checkpoints=self.bind(self.mac, 1, run))
+        req = self.requirements({self.mac: 1})
+        self.assertTrue(admission(self.db, **req)['eligible'])
+        snapshot = ledger.ledger_snapshot(self.db, source_requirements=req)
+        self.assertEqual(snapshot['providers']['codex']['coverage_status'], 'partial')
+        self.assertEqual(snapshot['summary']['totals']['total'], 28)
+
+    def test_partial_or_ambiguous_pairs_never_attest(self):
+        from tokenometer.source_coverage import _codex_transport
+        for reason, mutate in {
+            'missing': lambda r: r.pop(),
+            'reused response': lambda r: r[3]['payload'].update(response_id='a'),
+            'unknown response': lambda r: r[3]['payload'].pop('response_id'),
+            'metadata': lambda r: r.insert(3, r[0]),
+            'owner': lambda r: r[2]['payload'].update(thread_id='other'),
+            'child': lambda r: r[0]['payload'].update(parent_id='other'),
+            'late': lambda r: r[2].update(timestamp=r[-1]['timestamp']),
+            'order': lambda r: r.insert(3, r.pop(2)),
+            'vector': lambda r: r[1]['payload']['usage'].update(reasoning_output_tokens=2),
+            'baseline': lambda r: r[4]['payload']['info']['total_token_usage'].update(input_tokens=21),
+        }.items():
+            with self.subTest(reason=reason):
+                rows = self.paired_rows()
+                mutate(rows)
+                result = self.collect_rows(rows)
+                self.assertNotIn('ordered_response_snapshot_pairs', result.stats)
+                self.assertFalse(_codex_transport(result.stats, result.warnings))
+
+    def test_historical_and_inconsistent_diagnostics_stay_held(self):
+        from tokenometer.source_coverage import _codex_transport
+        result = self.collect_rows(self.paired_rows())
+        for key, value in [('ordered_response_snapshot_pairs', None), ('events', 1),
+                           ('legacy_resets', 1), ('legacy_future_snapshots', 1),
+                           ('ordered_response_snapshot_pairs', True)]:
+            stats = dict(result.stats)
+            if value is None:
+                del stats[key]
+            else:
+                stats[key] = value
+            self.assertFalse(_codex_transport(stats, result.warnings))
+        self.assertFalse(_codex_transport(result.stats, result.warnings + ['other']))
+        self.assertFalse(_codex_transport(result.stats, []))
+
     def test_complete_delivery_keeps_partial_antigravity_quality(self):
         run = make_run(self.root / 'runs', [event(), antigravity_event('entry', ['2026-10-20T15:00:00Z'])],
                        providers=('codex', 'antigravity'), source_path='/example/a',
