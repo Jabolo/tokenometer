@@ -56,7 +56,7 @@ def registered(db):
     return True
 
 
-def _codex_transport(stats, warnings):
+def _codex_transport(stats, warnings, collection):
     """Only trusted, manifest-verified collectors can attest to physical order."""
     if warnings == []:
         return (not stats.get('legacy_events_suppressed_modern_overlap')
@@ -65,7 +65,21 @@ def _codex_transport(stats, warnings):
             or stats.get('status') != 'partial' or stats.get('incomplete') is not True):
         return False
     pairs = ledger._safe_count(stats.get('ordered_response_snapshot_pairs'))
-    if not pairs or any(ledger._safe_count(stats.get(key)) != pairs for key in (
+    if not pairs:
+        return False
+    platform = collection.get('summary', {}).get('platforms', {}).get('codex', {})
+    params = collection.get('parameters', {})
+    reconciliation = collection.get('reconciliation', {})
+    if (ledger._safe_count(platform.get('events')) != pairs
+            or ledger._safe_count(platform.get('total')) != ledger._safe_count(stats.get('legacy_suppressed_token_upper_bound'))
+            or ledger._safe_count(platform.get('total')) is None
+            or collection.get('since') is not None or collection.get('project_filter') is not None
+            or params.get('snapshot_mode') != 'full' or params.get('exclude_session_hashes') != []
+            or set(reconciliation) != {'duplicates_removed', 'conflicting_keys', 'receipt_conflicts',
+                                       'future_excluded', 'before_since_excluded', 'sessions_excluded'}
+            or any(ledger._safe_count(v) != 0 for v in reconciliation.values())):
+        return False
+    if any(ledger._safe_count(stats.get(key)) != pairs for key in (
             'events', 'modern_records_seen', 'modern_events', 'legacy_snapshots_seen',
             'legacy_events', 'legacy_events_suppressed_modern_overlap')):
         return False
@@ -96,7 +110,7 @@ def _complete(collection, provider, roots):
                  'malformed_records', 'conflicting_events_excluded', 'conflicts', 'resets'))):
         return False
     if provider == 'codex':
-        return (_codex_transport(stats, data.get('warnings'))
+        return (_codex_transport(stats, data.get('warnings'), collection)
                 and ledger._safe_count(stats.get('roots_supplied')) == len(roots)
                 and ledger._safe_count(stats.get('missing_sources')) == 0
                 and ledger._safe_count(inv.get('missing_sources')) == 0

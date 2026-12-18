@@ -69,13 +69,20 @@ class SourceTests(unittest.TestCase):
         write_jsonl(self.root / 'sessions' / 'a.jsonl', rows)
         return collect([self.root], CUTOFF)
 
+    def paired_run(self, result, omit=False):
+        from tokenometer.capture import canonicalize, persist_run
+        cutoff = CUTOFF
+        rows, reconciliation = canonicalize(result.events, cutoff)
+        return persist_run(self.root / 'runs', rows[:1] if omit else rows,
+                           {'codex': result}, cutoff, None, 'UTC', cutoff.isoformat(),
+                           {'codex': [Path('/example/a')]}, reconciliation)
+
     def test_ordered_pairs_only_qualify_delivery(self):
         result = self.collect_rows(self.paired_rows())
         self.assertEqual(result.stats['ordered_response_snapshot_pairs'], 2)
         self.assertEqual(len(result.events), 2)
         self.assertEqual(result.warnings, ['codex_legacy_modern_overlap'])
-        run = self.run_for(self.mac, result.events, provider_stats={'codex': result.stats},
-                           warnings={'codex': result.warnings})
+        run = self.paired_run(result)
         ledger.ingest_runs(self.db, [run], source_checkpoints=self.bind(self.mac, 1, run))
         req = self.requirements({self.mac: 1})
         self.assertTrue(admission(self.db, **req)['eligible'])
@@ -84,10 +91,13 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(snapshot['summary']['totals']['total'], 28)
 
     def test_partial_or_ambiguous_pairs_never_attest(self):
-        from tokenometer.source_coverage import _codex_transport
         for reason, mutate in {
             'missing': lambda r: r.pop(),
             'reused response': lambda r: r[3]['payload'].update(response_id='a'),
+            'nested response': lambda r: r[1].update(response_id='b'),
+            'nested session': lambda r: r[0].update(session_id='other'),
+            'extra last only': lambda r: r.insert(2, {'type': 'event_msg', 'payload': {
+                'type': 'token_count', 'info': {'last_token_usage': r[1]['payload']['usage']}}}),
             'unknown response': lambda r: r[3]['payload'].pop('response_id'),
             'metadata': lambda r: r.insert(3, r[0]),
             'owner': lambda r: r[2]['payload'].update(thread_id='other'),
@@ -102,11 +112,17 @@ class SourceTests(unittest.TestCase):
                 mutate(rows)
                 result = self.collect_rows(rows)
                 self.assertNotIn('ordered_response_snapshot_pairs', result.stats)
-                self.assertFalse(_codex_transport(result.stats, result.warnings))
 
     def test_historical_and_inconsistent_diagnostics_stay_held(self):
         from tokenometer.source_coverage import _codex_transport
         result = self.collect_rows(self.paired_rows())
+        collection = ledger._prepare_run(self.paired_run(result))['collection']
+        self.assertTrue(_codex_transport(result.stats, result.warnings, collection))
+        shortened = ledger._prepare_run(self.paired_run(result, omit=True))['collection']
+        self.assertFalse(_codex_transport(result.stats, result.warnings, shortened))
+        for name in collection['reconciliation']:
+            changed = dict(collection, reconciliation={**collection['reconciliation'], name: 1})
+            self.assertFalse(_codex_transport(result.stats, result.warnings, changed))
         for key, value in [('ordered_response_snapshot_pairs', None), ('events', 1),
                            ('legacy_resets', 1), ('legacy_future_snapshots', 1),
                            ('ordered_response_snapshot_pairs', True)]:
@@ -115,9 +131,9 @@ class SourceTests(unittest.TestCase):
                 del stats[key]
             else:
                 stats[key] = value
-            self.assertFalse(_codex_transport(stats, result.warnings))
-        self.assertFalse(_codex_transport(result.stats, result.warnings + ['other']))
-        self.assertFalse(_codex_transport(result.stats, []))
+            self.assertFalse(_codex_transport(stats, result.warnings, collection))
+        self.assertFalse(_codex_transport(result.stats, result.warnings + ['other'], collection))
+        self.assertFalse(_codex_transport(result.stats, [], collection))
 
     def test_complete_delivery_keeps_partial_antigravity_quality(self):
         run = make_run(self.root / 'runs', [event(), antigravity_event('entry', ['2026-10-20T15:00:00Z'])],

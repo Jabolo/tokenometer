@@ -339,6 +339,11 @@ def _scan_file(path: Path, area: str) -> _SessionFile:
                         or _valid_id(obj.get("thread_id"))
                         or _valid_id(obj.get("session_id"))
                     )
+                    if any(_valid_id(envelope[key]) != thread_id
+                           for envelope, keys in ((payload, ("thread_id", "id", "session_id")),
+                                                  (obj, ("thread_id", "session_id")))
+                           for key in keys if key in envelope):
+                        scanned.ambiguous_stream = True
                     parent_id = (
                         _valid_id(payload.get("parent_thread_id"))
                         or _valid_id(payload.get("parent_id"))
@@ -378,6 +383,9 @@ def _scan_file(path: Path, area: str) -> _SessionFile:
                             scanned.ambiguous_stream = True
 
                 if kind == "token_usage_record":
+                    if ("response_id" in obj and "response_id" in payload
+                            and _valid_id(obj["response_id"]) != _valid_id(payload["response_id"])):
+                        scanned.ambiguous_stream = True
                     usage = payload.get("usage")
                     if not isinstance(usage, dict):
                         usage = obj.get("usage")
@@ -407,6 +415,8 @@ def _scan_file(path: Path, area: str) -> _SessionFile:
                     info = info if isinstance(info, dict) else {}
                     total = _counter_object(info.get("total_token_usage"))
                     last = _counter_object(info.get("last_token_usage"))
+                    if info and (not _all_known(total) or not _all_known(last)):
+                        scanned.ambiguous_stream = True
                     if any(value is not None for value in total.values()):
                         ordinal = payload.get("ordinal", obj.get("ordinal", line_no))
                         if type(ordinal) is not int:
