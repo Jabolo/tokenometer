@@ -89,6 +89,17 @@ class WriterTests(unittest.TestCase):
         self.git("add", "-u")
         self.git("-c", f"user.signingkey={self.key}", "commit", "-S", "-qm", "invalid")
         self.denied(self.git("rev-parse", "HEAD"))
+        self.denied(self.commit(3))
+
+    def test_intermediate_aggregate_size_checked_before_loading(self):
+        # The larger blob remains valid JSON. Under a small bound only the
+        # first version fails. No large files are needed for this case.
+        self.commit(222222)
+        head = self.commit(3)
+        limit = (self.root / "web/data.json").stat().st_size
+        with patch("tokenometer.release_guard.MAX_FILE_BYTES", limit):
+            with self.assertRaisesRegex(publication.PublicationError, "too_large"):
+                publication.verify_writer(self.root, head, self.policy)
 
     def test_all_deploy_routes_recheck_current_main(self):
         sha = self.commit(2)

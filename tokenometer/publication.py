@@ -88,7 +88,7 @@ def verify_writer(root: Path, sha: str, policy: str) -> int:
     Every intervening commit must be a signed, regular aggregate change.
     This gate does not approve data quality or protect the Git ref itself.
     """
-    from .release_guard import validate_aggregate_file
+    from .release_guard import MAX_FILE_BYTES, validate_aggregate_file
 
     match = re.fullmatch(
         r"v1 ([0-9a-f]{40}) ([1-9][0-9]{0,2}) ([1-9][0-9]{9}) ssh-ed25519 ([A-Za-z0-9+/]{68})",
@@ -109,6 +109,7 @@ def verify_writer(root: Path, sha: str, policy: str) -> int:
             return subprocess.run(
                 ["git", "--no-replace-objects", *args], cwd=root, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10,
+                env={k: v for k, v in os.environ.items() if k not in {"GH_TOKEN", "MILEAGE_WRITER_POLICY"}},
             ).stdout
         except (OSError, subprocess.SubprocessError):
             raise PublicationError("writer_verification_failed") from None
@@ -134,6 +135,12 @@ def verify_writer(root: Path, sha: str, policy: str) -> int:
                          "--no-commit-id", "-z", parent, revision)
             if not re.fullmatch(rb":100644 100644 [0-9a-f]{40} [0-9a-f]{40} M\x00web/data\.json\x00", change):
                 raise PublicationError("writer_scope_invalid")
+            blob = revision + ":web/data.json"
+            if int(git("cat-file", "-s", blob)) > MAX_FILE_BYTES:
+                raise PublicationError("writer_aggregate_too_large")
+            candidate = allowed.with_name("data.json")
+            candidate.write_bytes(git("cat-file", "blob", blob))
+            validate_aggregate_file(candidate)
             if parent == anchor:
                 break
             revision = parent

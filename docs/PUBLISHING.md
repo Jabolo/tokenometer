@@ -52,7 +52,8 @@ publication. Keep the existing workflow in place until the transition is ready.
 5. The deploy job checks every commit back to the anchor. Each must have one
    parent, one trusted signature and exactly one regular-file change to
    `web/data.json`. A later trusted signature cannot clear an intervening
-   unsigned change. The workflow rechecks the aggregate bytes and main before
+   unsigned change. Every changed aggregate must pass size, schema and privacy
+   validation. The workflow rechecks the aggregate bytes and main before
    upload. A retry of the same head counts as the same update. Check the
    actual deployment, served bytes and source evidence separately.
 
