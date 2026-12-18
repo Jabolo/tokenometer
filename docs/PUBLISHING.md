@@ -18,6 +18,51 @@ The guard rejects unknown paths and aggregate keys, private metadata and inconsi
 
 Wrangler diagnostics remain enabled so deployment failures retain their actionable error messages. Never enable shell tracing or publish request headers or credentials. Workflow concurrency serializes deployments; a scheduled check cannot cancel an active push deployment.
 
+## Single aggregate writer
+
+This workflow requires a deployment policy before any upload, including a manual
+dispatch or scheduled recovery. With no valid policy the check fails and the
+previous Pages deployment stays online. Installing the gate interrupts unsigned
+publication. Keep the existing workflow in place until the transition is ready.
+
+1. Confirm the previous deployment and recovery point. Pause and drain the old
+   writer, queued uploads and recovery attempts. Protect main against deletion,
+   force pushes and unreviewed changes to release code and deployment settings.
+   Disable alternate upload paths. Keep one supervised writer and one scheduler.
+2. Select an independently reviewed main commit as the exact code anchor.
+   Create a dedicated Ed25519 signing key on the single publisher. Use an
+   isolated signing identity with access limited to that publisher. Do not copy
+   existing login material. Never commit signing material or machine settings.
+3. Set the production environment secret `MILEAGE_WRITER_POLICY` to a single
+   space-separated line with this format. Supply only the two fields of the
+   public key, with no trailing comment or newline.
+
+   ```text
+   v1 ANCHOR_SHA MAX_UPDATES EXPIRES_UNIX_SECONDS ssh-ed25519 PUBLIC_KEY_BASE64
+   ```
+
+   Use a full lowercase 40-character anchor, a decimal limit of 1 through 168
+   updates and a ten-digit UTC expiry. The anchor itself cannot deploy. Renew
+   the policy deliberately for a new approved base, key, time or update limit.
+4. Sign each data-only commit using Git SSH signing. Start from the last
+   confirmed main head. Run the same `verify_writer` check locally on the
+   clean checkout before pushing. Use a normal fast-forward update. Reconcile
+   a lost push response against the intended head and deployment before any
+   retry. Never rebase a pending publication over another writer.
+5. The deploy job checks every commit back to the anchor. Each must have one
+   parent, one trusted signature and exactly one regular-file change to
+   `web/data.json`. A later trusted signature cannot clear an intervening
+   unsigned change. The workflow rechecks the aggregate bytes and main before
+   upload. A retry of the same head counts as the same update. Check the
+   actual deployment, served bytes and source evidence separately.
+
+The gate protects the existing Pages upload path. It cannot prevent Git pushes,
+stop an administrator changing the workflow, revoke an in-flight job, detect
+a force reset to an older signed head or determine whether the private source
+inventory is complete. Restrict changes to the workflow and policy separately.
+For an incident stop the writer, disable the policy and drain active jobs.
+Verify the last good deployment before restoring anything.
+
 ## Retry deployment without collection
 
 Run `gh workflow run check.yml --ref main --repo Jabolo/tokenometer` to validate and deploy the existing committed public tree. This does not run the collector, modify aggregate bytes or reset local daily state. Inspect the resulting Actions run and its production-verification step.
@@ -44,7 +89,7 @@ Script and stylesheet URLs in `web/index.html` use the first 12 hexadecimal char
 
 ## Rollback and pause
 
-Stop the local scheduled job with the uninstall command in DAILY-REFRESH.md. The public page keeps its last deployment. To revert a public data/code change, create a reviewed Git revert and push `main`; do not rewrite public history. Cloudflare Pages can also promote a prior successful deployment for immediate rollback. Resume collection only after correcting the private failure and reviewing the aggregate.
+Keep the scheduled job stopped and writer policy disabled during recovery. The public page keeps its last deployment. Cloudflare Pages can promote a prior successful deployment for immediate rollback. Reconcile main with a reviewed forward correction. Never rewrite public history. Re-arm only after reviewing the corrected aggregate, verifying a fresh code anchor and confirming that the previous publisher has stopped. A code correction requires a new deployment policy before the next signed data update.
 
 Never copy authentication values into source, Git commit messages, public build output or this document. Use the existing Git credential helper for the Mac job. The Cloudflare account ID and API token are held only in the GitHub production environment secrets and are never part of the data export. The Mac job needs only its existing Git credentials. Deployment-token permissions should be restricted to Pages Write for the hosting account; DNS changes belong to the one-time operator setup, not the daily pipeline.
 

@@ -59,6 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
@@ -68,6 +69,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -m tokenometer.publication current-main
+      - name: Require authorized aggregate history before upload
+        if: steps.revision.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MILEAGE_WRITER_POLICY: ${{ secrets.MILEAGE_WRITER_POLICY }}
+        run: python -m tokenometer.publication authorize-upload
       - name: Publish static assets to Cloudflare Pages
         if: steps.revision.outputs.current == 'true'
         uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
