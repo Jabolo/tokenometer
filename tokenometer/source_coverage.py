@@ -1,0 +1,278 @@
+"""Private full-capture admission. Never publish host names or source aliases.
+
+A trusted receiver supplies the host binding, contiguous sequence and durable
+receipt time. An independent inventory supplies the expected final sequence and
+minimum online cutoff. Neither is inferred from successfully imported rows.
+Existing captures retain their identities. Registration adds lineage only.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+
+from . import ledger
+from .models import digest, utc_timestamp
+
+
+@dataclass(frozen=True, order=True)
+class Source:
+    host: str
+    provider: str
+    source: str  # digest(str(root)) from the verified private inventory
+
+    def __post_init__(self):
+        if (not isinstance(self.host, str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}', self.host)
+                or self.provider not in ledger.PROVIDERS
+                or not isinstance(self.source, str) or not re.fullmatch(r'[a-f0-9]{64}', self.source)):
+            raise ValueError('Invalid private source identity')
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    source: Source
+    sequence: int
+    received_at: str
+
+
+def _instant(value):
+    canonical = utc_timestamp(value)
+    if canonical is None:
+        raise ValueError('Expected a timestamp with timezone')
+    return datetime.fromisoformat(canonical.replace('Z', '+00:00'))
+
+
+def registered(db):
+    version = db.execute("SELECT value FROM ledger_meta WHERE key='source_coverage'").fetchone()
+    table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_checkpoints'").fetchone()
+    if not table and not version:
+        return False
+    if not table or version != ('1',):
+        raise ledger.LedgerIntegrityError('Incomplete private coverage extension')
+    return True
+
+
+def _complete(collection, provider):
+    data = collection['providers'][provider]
+    return (collection.get('execution_status') == 'complete'
+            and collection.get('coverage_status') == 'qualified'
+            and data.get('warnings') == []
+            and ledger._provider_coverage_status(data['stats'], data['warnings']) == 'qualified')
+
+
+def register(db, runs, checkpoints):
+    """Called under the ingestion transaction, after receipt validation."""
+    active = registered(db)
+    if checkpoints is None:
+        if active and runs:
+            raise ValueError('Source checkpoints required for this ledger')
+        return
+    if not runs or not isinstance(checkpoints, Mapping) or set(checkpoints) != set(runs):
+        raise ValueError('Checkpoint set must match the verified captures')
+    if not active:
+        db.execute("""CREATE TABLE source_checkpoints (
+            host TEXT NOT NULL, provider TEXT NOT NULL, source TEXT NOT NULL,
+            seq INTEGER NOT NULL CHECK(seq>0), received TEXT NOT NULL,
+            run_id TEXT NOT NULL REFERENCES capture_runs(run_id),
+            PRIMARY KEY(host,provider,source,seq), UNIQUE(run_id,provider,source))""")
+        db.execute("INSERT INTO ledger_meta VALUES('source_coverage','1')")
+
+    entries = []
+    for run_id, run in runs.items():
+        rows = list(checkpoints[run_id])
+        inventory = json.loads(run['source_inventory_json'])
+        providers = run['collection']['providers']
+        if not rows or any(not isinstance(r, Checkpoint) or not isinstance(r.source, Source) for r in rows):
+            raise ValueError('Invalid source checkpoints')
+        if len({r.source.host for r in rows}) != 1:
+            raise ValueError('One capture must bind to one host')
+        expected = set()
+        for provider in providers:
+            roots = inventory.get(provider)
+            if not isinstance(roots, list) or not roots or not all(isinstance(s, str) and s for s in roots):
+                raise ValueError('Unknown source inventory')
+            expected.update((provider, digest(root)) for root in roots)
+        if len(rows) != len(expected) or {(r.source.provider, r.source.source) for r in rows} != expected:
+            raise ValueError('Checkpoint inventory mismatch')
+        for r in rows:
+            if type(r.sequence) is not int or r.sequence < 1:
+                raise ValueError('Invalid source sequence')
+            if not _instant(run['cutoff']) <= _instant(run['completed_at']) <= _instant(r.received_at):
+                raise ValueError('Invalid capture or receipt order')
+            entries.append((r.source, r.sequence, run_id, utc_timestamp(r.received_at), run['cutoff']))
+
+    for source, seq, run_id, received, cutoff in sorted(entries):
+        key = (source.host, source.provider, source.source)
+        prev = db.execute("""SELECT seq, received, collection_json FROM source_checkpoints
+            JOIN capture_runs USING(run_id) WHERE host=? AND provider=? AND source=?
+            ORDER BY seq DESC LIMIT 1""", key).fetchone()
+        if prev and seq <= prev[0]:
+            old = db.execute("""SELECT run_id FROM source_checkpoints
+                WHERE host=? AND provider=? AND source=? AND seq=?""", (*key, seq)).fetchone()
+            if old != (run_id,):
+                raise ValueError('Source sequence already committed with different evidence')
+            # A retransmission may arrive later. Preserve the first durable
+            # receipt, including its original freshness and cutoff.
+            continue
+        if db.execute("""SELECT 1 FROM source_checkpoints
+                         WHERE run_id=? AND provider=? AND source=?""",
+                      (run_id, source.provider, source.source)).fetchone():
+            raise ValueError('Capture checkpoint cannot be rebound')
+        if seq != (prev[0]+1 if prev else 1):
+            raise ValueError('Source sequence gap')
+        if prev and (_instant(received) < _instant(prev[1])
+                     or _instant(cutoff) < _instant(json.loads(prev[2])['cutoff'])):
+            raise ValueError('Source checkpoint regressed')
+        db.execute("INSERT INTO source_checkpoints VALUES(?,?,?,?,?,?)", (*key, seq, received, run_id))
+
+
+def _ambiguous_identity(db):
+    """A stronger key can hide an older key under a different digest.
+
+    Old receipts don't retain all provider aliases. A collision in a session
+    and slot is a reason to stop, never authorization to merge two events.
+    Multiple distinct records can occupy one row. Allow a group observed
+    together, but hold a change in membership between captures at that slot.
+    """
+    slots = {}
+    collisions = {}
+
+    def observe(signature, key):
+        first = slots.setdefault(signature, key)
+        if key != first:
+            collisions.setdefault(signature, {first}).add(key)
+
+    for key, payload in db.execute("""SELECT event_key,payload_json FROM event_versions
+                                     WHERE platform='antigravity'"""):
+        event = json.loads(payload)
+        for owner in event['session_aliases']:
+            # A copied store can renumber rows. A dated, matching vector in
+            # the same conversation is another potential join, never an ID.
+            if event['timestamp'] is not None:
+                dated = (owner, _instant(event['timestamp']), event['fresh_input'],
+                         event['cache_read'], event['cache_write'], event['output'])
+                observe(dated, key)
+            for ref in event['counter_receipt']['source_refs']:
+                slot = (owner, ref['kind'], ref['index'], ref['retry'])
+                observe(slot, key)
+    if not collisions:
+        return False
+    # Leave only contested signatures in memory during the lineage scan.
+    slots.clear()
+    suspicious = {frozenset(keys) for keys in collisions.values()}
+    # The run_events PK is ordered by run. Scan once instead of looking up
+    # every possible collision in every historical snapshot.
+    groups = {}
+    for group in suspicious:
+        for key in group:
+            groups.setdefault(key, []).append(group)
+    present = {}
+    previous = None
+    for run_id, key in db.execute("""
+            SELECT DISTINCT run_id,event_key FROM run_events
+            WHERE event_key GLOB 'antigravity:*' ORDER BY run_id"""):
+        if run_id != previous:
+            if any(len(group) != n for group, n in present.items()):
+                return True
+            present.clear()
+            previous = run_id
+        for group in groups.get(key, ()):
+            present[group] = present.get(group, 0) + 1
+    return any(len(group) != n for group, n in present.items())
+
+
+def inspect(db, *, required, as_of, through, offline_hosts=()):
+    """Return private evidence for one read transaction. No authorization effect."""
+    now, minimum = _instant(as_of), _instant(through)
+    if (minimum > now or not isinstance(required, Mapping) or not required or
+            not all(isinstance(s, Source) and type(n) is int and n > 0 for s, n in required.items())):
+        raise ValueError('Invalid required sources or observation window')
+    if isinstance(offline_hosts, str):
+        raise ValueError('Expected a collection of explicitly offline hosts')
+    offline = set(offline_hosts)
+    if not offline <= {s.host for s in required}:
+        raise ValueError('Unrecognized offline host')
+    rows = {s: {'source': s, 'sequence': None, 'last_complete_sequence': None, 'cutoff': None,
+                'received_at': None, 'run_id': None, 'status': 'unknown'} for s in required}
+    gaps = set()
+    if registered(db):
+        for host, provider, root, seq, received, run_id, metadata in db.execute("""
+            SELECT host,provider,source,seq,received,run_id,collection_json
+              FROM source_checkpoints LEFT JOIN capture_runs USING(run_id)
+             ORDER BY host,provider,source,seq"""):
+            source = Source(host, provider, root)
+            if source not in rows:
+                gaps.add('omitted registered source')
+                continue
+            row = rows[source]
+            if seq != (row['sequence'] or 0)+1 or metadata is None:
+                raise ledger.LedgerIntegrityError('Missing source lineage')
+            row['sequence'] = seq
+            collection = json.loads(metadata)
+            cutoff = utc_timestamp(collection['cutoff'])
+            if not _instant(cutoff) <= _instant(collection['completed_at']) <= _instant(received):
+                raise ledger.LedgerIntegrityError('Inconsistent source timing')
+            if _instant(received) > now:
+                gaps.add('future receipt')
+            if _complete(collection, provider):
+                row.update(last_complete_sequence=seq, cutoff=cutoff, received_at=received, run_id=run_id)
+        # Earlier ledgers lack host bindings. A root retained from those
+        # captures still needs explicit inventory coverage. Matching its
+        # path never assigns the legacy events to a particular host.
+        seen = {(s.provider, s.source) for s in rows}
+        for raw, inventory in db.execute('SELECT collection_json,source_inventory_json FROM capture_runs'):
+            roots = json.loads(inventory)
+            for provider in json.loads(raw)['providers']:
+                paths = roots.get(provider)
+                if (not isinstance(paths, list) or not paths
+                        or not all(isinstance(p, str) and p and (provider, digest(p)) in seen for p in paths)):
+                    gaps.add('omitted retained source')
+        if _ambiguous_identity(db):
+            gaps.add('ambiguous cross-version identity')
+    if db.execute('SELECT 1 FROM event_state WHERE conflicted=1 LIMIT 1').fetchone():
+        gaps.add('conflicting evidence')
+    for source, row in rows.items():
+        if row['sequence'] != required[source]:
+            gaps.add('unknown required range')
+        elif row['last_complete_sequence'] != row['sequence']:
+            row['status'] = 'partial'
+            gaps.add('incomplete source')
+        elif source.host in offline:
+            row['status'] = 'offline'
+        elif _instant(row['cutoff']) < minimum:
+            row['status'] = 'stale'
+            gaps.add('stale online source')
+        else:
+            row['status'] = 'complete'
+    # The capture format attributes events to a run, not to an arbitrary
+    # subset of its roots. A split group would retain stale visibility for
+    # the replaced roots. Require a coherent inventory per active run.
+    active = {}
+    for source, row in rows.items():
+        if row['run_id']:
+            active.setdefault((row['run_id'], source.provider), set()).add(source.source)
+    for (run_id, provider), roots in active.items():
+        raw, = db.execute("SELECT source_inventory_json FROM capture_runs WHERE run_id=?", (run_id,)).fetchone()
+        if roots != {digest(root) for root in json.loads(raw)[provider]}:
+            gaps.add('split source inventory')
+    return {'eligible': not gaps, 'gaps': sorted(gaps), 'rows': list(rows.values())}
+
+
+def admission(path, **requirements):
+    """Inspect an existing private ledger, without creating any host claims.
+
+    Supply required={Source: final_sequence}, as_of (observation time),
+    through (minimum online cutoff) and optional offline_hosts. Use aware
+    ISO timestamps and independently verified, one-based sequence numbers.
+    Offline status only waives the cutoff minimum for a dated complete
+    checkpoint. An eligible source set still needs all other release gates.
+    Pass the same requirements to ledger_snapshot for transactional recheck.
+    """
+    with closing(ledger._connect(Path(path), create=False)) as db:
+        db.execute('BEGIN')
+        ledger._assert_projection_coverage(db)
+        return inspect(db, **requirements)
