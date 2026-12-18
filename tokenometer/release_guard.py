@@ -55,6 +55,7 @@ PUBLIC_RELEASE_PATHS = frozenset({
     "tokenometer/compare.py",
     "tokenometer/config.py",
     "tokenometer/ledger.py",
+    "tokenometer/source_coverage.py",
     "tokenometer/models.py",
     "tokenometer/pipeline.py",
     "tokenometer/public.py",
@@ -77,6 +78,7 @@ PUBLIC_RELEASE_PATHS = frozenset({
     "tests/test_codex.py",
     "tests/test_compare.py",
     "tests/test_ledger.py",
+    "tests/test_source_coverage.py",
     "tests/test_pipeline.py",
     "tests/test_public.py",
     "tests/test_publication.py",
@@ -163,6 +165,19 @@ def _totals(value: Any, label: str) -> dict[str, int]:
     return result
 
 
+def validate_mac_feed(value: Any, generated_at: str) -> dict[str, str]:
+    """Accept only a coarse receiver time and the feed state at generation."""
+    feed = _object(value, {'status', 'last_received_at'}, 'Mac feed')
+    status = feed['status']
+    _require(type(status) is str and status in ('current', 'stale'), 'Invalid Mac feed status')
+    received = _timestamp(feed['last_received_at'], 'Mac feed last_received_at')
+    _require(received.endswith(':00Z'), 'Mac receipt must be rounded to a UTC minute')
+    _require(datetime.fromisoformat(received.replace('Z', '+00:00')) <=
+             datetime.fromisoformat(generated_at.replace('Z', '+00:00')),
+             'Mac receipt cannot follow report generation')
+    return {'status': status, 'last_received_at': received}
+
+
 def validate_agent_summary(value: Any, generated_at: str) -> dict[str, Any]:
     """Fixed aggregate-only agent fields; never expose identity or evidence rows."""
     source = _object(value, set(PROVIDER_LABELS), 'agents')
@@ -228,6 +243,8 @@ def validate_public_payload(value: Any) -> dict[str, Any]:
     arbitrary free-text field can pass this schema.
     """
     keys = _TOP_KEYS | ({'agents'} if type(value) is dict and 'agents' in value else set())
+    if type(value) is dict and 'mac_feed' in value:
+        keys.add('mac_feed')
     if type(value) is dict and 'history_audit' in value:
         keys.add('history_audit')
     if type(value) is dict and 'supplemental_daily' in value:
@@ -384,6 +401,8 @@ def validate_public_payload(value: Any) -> dict[str, Any]:
         "daily": rows,
         "quality": quality,
     }
+    if 'mac_feed' in source:
+        result['mac_feed'] = validate_mac_feed(source['mac_feed'], generated_at)
     if 'history_audit' in source:
         result['history_audit'] = validate_history_audit(source['history_audit'], providers)
     if 'agents' in source:

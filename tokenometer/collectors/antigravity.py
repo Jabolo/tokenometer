@@ -24,7 +24,8 @@ from urllib.parse import quote
 from tokenometer.models import CollectionResult, UsageEvent, digest, utc_timestamp
 
 
-_PROTO_LIMIT = 16 * 1024 * 1024
+_PROTO_LIMIT = 24 * 1024 * 1024
+_MAX_PROTO_FIELDS = 65536
 _MAX_COUNTER = (1 << 63) - 1
 _BACKUP_TIMEOUT_ENV = "TOKENOMETER_ANTIGRAVITY_SNAPSHOT_TIMEOUT_SECONDS"
 _DEFAULT_BACKUP_SECONDS = 5.0
@@ -142,6 +143,7 @@ class _ProtoError(ValueError):
     _CODES = {
         "protobuf blob missing": "PROTO_BLOB_MISSING",
         "protobuf blob too large": "PROTO_BLOB_TOO_LARGE",
+        "protobuf field limit exceeded": "PROTO_FIELD_LIMIT",
         "truncated varint": "TRUNCATED_VARINT",
         "varint overflow": "VARINT_OVERFLOW",
         "invalid field number": "INVALID_FIELD_NUMBER",
@@ -167,7 +169,7 @@ class _ProtoError(ValueError):
 class _Field:
     number: int
     wire: int
-    value: int | bytes
+    value: int | bytes | memoryview
 
 
 @dataclass
@@ -270,7 +272,7 @@ def discover_roots(home: Path | None = None) -> list[Path]:
     return result
 
 
-def _read_varint(data: bytes, position: int) -> tuple[int, int]:
+def _read_varint(data: bytes | memoryview, position: int) -> tuple[int, int]:
     value = 0
     for index in range(10):
         if position >= len(data):
@@ -292,12 +294,14 @@ def _read_varint(data: bytes, position: int) -> tuple[int, int]:
 def _decode_fields(data: object) -> list[_Field]:
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise _ProtoError("protobuf blob missing")
-    blob = bytes(data)
-    if len(blob) > _PROTO_LIMIT:
+    if len(data) > _PROTO_LIMIT:
         raise _ProtoError("protobuf blob too large")
+    blob = memoryview(data)
     result: list[_Field] = []
     position = 0
     while position < len(blob):
+        if len(result) >= _MAX_PROTO_FIELDS:
+            raise _ProtoError("protobuf field limit exceeded")
         tag, position = _read_varint(blob, position)
         number, wire = tag >> 3, tag & 7
         if number <= 0:
@@ -324,7 +328,7 @@ def _decode_fields(data: object) -> list[_Field]:
     return result
 
 
-def _values(fields: Sequence[_Field], number: int, wire: int) -> list[int | bytes]:
+def _values(fields: Sequence[_Field], number: int, wire: int) -> list[int | bytes | memoryview]:
     return [item.value for item in fields if item.number == number and item.wire == wire]
 
 
@@ -626,7 +630,7 @@ def _parse_generation_blob(
         raise _ProtoError("generation chat field has wrong wire type")
     result: list[_Observation] = []
     for chat_index, chat_blob in enumerate(chat_blobs):
-        chat = _decode_fields(bytes(chat_blob))
+        chat = _decode_fields(chat_blob)
         generation_time = None
         generation_infos = _values(chat, 9, 2)
         if any(item.number == 9 and item.wire != 2 for item in chat):
@@ -1089,13 +1093,19 @@ def _scan_database(path: Path, scan: _Scan) -> None:
                 query_deadline = time.monotonic() + _QUERY_SECONDS
                 snapshot.set_progress_handler(lambda: int(time.monotonic() >= query_deadline), 1000)
                 cursor = snapshot.execute(
-                    f'SELECT {idx_sql} AS idx, "data", {size_sql} AS stored_size '
+                    f'SELECT {idx_sql} AS idx, CASE WHEN length("data") <= {_PROTO_LIMIT} THEN "data" ELSE NULL END AS data, length("data") AS data_length, {size_sql} AS stored_size '
                     f'FROM gen_metadata WHERE "data" IS NOT NULL ORDER BY {idx_sql}'
                 )
                 for position, row in enumerate(cursor):
                     scan.stats["records_inspected"] += 1
                     index = _row_index(row, position)
                     data = row["data"]
+                    if data is None:
+                        scan.stats["malformed_records"] += 1
+                        scan.stats["schema_errors"] += 1
+                        scan.warnings["MALFORMED_PROTO_RECORD"] += 1
+                        _record_proto_failure(scan, path, "gen_metadata", index, row["data_length"], _ProtoError("protobuf blob too large"))
+                        continue
                     if row["stored_size"] is not None:
                         try:
                             if int(row["stored_size"]) != len(data):

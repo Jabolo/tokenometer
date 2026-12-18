@@ -28,6 +28,13 @@ function validPayload(value) {
     if(!source || !totals(source.totals) || !count(source.events) || !count(source.undated_events) || !count(source.source_errors) || typeof source.label!=='string' || !['complete','partial','unknown','unobserved'].includes(source.execution_status) || !['qualified','partial','unknown','unobserved'].includes(source.coverage_status))fail();
     for(const key of ['latest_cutoff','latest_capture_completed_at','last_successful_cutoff'])if(source[key]!==null&&!timestamp(source[key]))fail();
   }
+  if(Object.prototype.hasOwnProperty.call(value,'mac_feed')) {
+    const feed=value.mac_feed;
+    if(!exactKeys(feed,['last_received_at','status'])||!['current','stale'].includes(feed.status)||
+       !utcTimestamp(feed.last_received_at)||feed.last_received_at.startsWith('0000-')||
+       !feed.last_received_at.endsWith(':00Z')||!utcTimestamp(value.generated_at)||
+       Date.parse(feed.last_received_at)>Date.parse(value.generated_at))fail();
+  }
   if(Object.prototype.hasOwnProperty.call(value,'history_audit')) {
     if(!exactKeys(value.history_audit,['codex','antigravity']))fail();
     for(const name of ['codex','antigravity']) {
@@ -155,6 +162,14 @@ function renderFreshness() {
   $('local-read-time').hidden=!oldest;
   $('collected-label').title=selectedProviders().map(name=>`${data.providers[name].label}: successful read ${timeText(successfulCutoff(data.providers[name]))}`).join(' · ');
 }
+function renderFeed() {
+  const feed=data.mac_feed;
+  const minute=value=>dateText(value.slice(0,10))+' '+value.slice(11,16)+' UTC';
+  $('mac-feed').hidden=!feed;
+  $('mac-feed').textContent=feed?
+    `Report generated ${minute(data.generated_at)} · Mac feed ${feed.status} at generation · Last received ${minute(feed.last_received_at)}`:'';
+  $('legacy-cadence').hidden=Boolean(feed);
+}
 function renderAgentStats() {
   const section=$('agent-stats'),details=$('agent-details');
   section.hidden=details.hidden=!data.agents;
@@ -277,6 +292,7 @@ function render() {
   $('first-date').textContent=dates.length?`Earliest retained record: ${dateText(dates[0])}.`:'No dated records retained.';
   $('active-days').textContent=number.format(dates.length);
   renderFreshness();
+  renderFeed();
   renderAgentStats();
   $('new-context').textContent=short.format(totals.fresh_input+totals.cache_write);$('reused-context').textContent=short.format(totals.cache_read);$('generated-output').textContent=short.format(totals.output);
   const undated=totals.total-[...rows.values()].reduce((sum,value)=>sum+value.total,0);
@@ -285,7 +301,9 @@ function render() {
   $('undated-note').textContent=[undated?`${short.format(undated)} recorded tokens have no reliable day. They count above, but stay out of the charts.`:'',hasSupplement?'Some recorded tokens have no category breakdown.':''].filter(Boolean).join(' ');
   $('day-basis').textContent=dayBasisText();
   $('chart-subtitle').textContent=data.supplemental_daily?.length?'Some history may be missing; blank days do not mean no use.':'Local records only. Some sessions may be missing; blank days do not mean no use.';
-  document.querySelector('.method-copy > p').textContent=data.supplemental_daily?.length?'Usage includes saved Codex and Antigravity counters and additional reported daily Codex totals. Local events are counted once across repeated reads, copied histories and account switches. Reasoning is already included in output.':'Usage comes from counters saved on my Mac by Codex and Antigravity. Each event is counted once across repeated reads, copied histories and account switches. Reasoning is already included in output.';
+  document.querySelector('.method-copy > p').textContent=data.supplemental_daily?.length?
+    'Usage includes saved Codex and Antigravity counters and additional reported daily Codex totals. Local events are counted once across repeated reads, copied histories and account switches. Reasoning is already included in output.':
+    `Usage comes from counters saved${data.mac_feed?'':' on my Mac'} by Codex and Antigravity. Each event is counted once across repeated reads, copied histories and account switches. Reasoning is already included in output.`;
   $('provider-status').replaceChildren();
   for(const name of selectedProviders()) {
     const source=data.providers[name];const p=document.createElement('p');
