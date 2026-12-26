@@ -958,27 +958,51 @@ def _candidate_files(root: Path) -> list[Path]:
 
 def _readonly_snapshot(path: Path) -> sqlite3.Connection:
     uri = "file:" + quote(str(path.resolve()), safe="/") + "?mode=ro"
-    source = sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT)
     snapshot = sqlite3.connect(":memory:")
-    source.execute("PRAGMA query_only=ON")
-    deadline = time.monotonic() + _snapshot_timeout_seconds()
+
+    def remaining() -> float:
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError("snapshot deadline")
+        return budget
 
     def progress(_status: int, _remaining: int, _total: int) -> None:
-        if time.monotonic() >= deadline:
-            raise TimeoutError("snapshot deadline")
+        remaining()
 
     try:
-        source.backup(snapshot, pages=256, progress=progress, sleep=0.025)
+        # Use the same monotonic budget for lock acquisition and backup.
+        # A separate SQLite busy wait could overrun a short deadline.
+        source = sqlite3.connect(uri, uri=True, timeout=0.0)
+        try:
+            source.execute("PRAGMA query_only=ON")
+            deadline = time.monotonic() + _snapshot_timeout_seconds()
+            # BEGIN is deferred. Pin one read view before the first backup batch
+            # so SQLite cannot restart between steps when the WAL changes.
+            source.execute("BEGIN")
+            while True:
+                remaining()
+                try:
+                    source.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                    break
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    # Python < 3.11 only exposes the standard error text.
+                    busy = str(exc) == "database is locked" if code is None else (code & 0xFF) == sqlite3.SQLITE_BUSY
+                    if not busy:
+                        raise
+                    time.sleep(min(0.025, remaining()))
+            remaining()
+            source.backup(snapshot, pages=256, progress=progress, sleep=0.025)
+        finally:
+            source.close()
+        snapshot.row_factory = sqlite3.Row
+        snapshot.execute("PRAGMA query_only=ON")
+        query_deadline = time.monotonic() + _QUERY_SECONDS
+        snapshot.set_progress_handler(lambda: int(time.monotonic() >= query_deadline), 1000)
+        return snapshot
     except BaseException:
         snapshot.close()
         raise
-    finally:
-        source.close()
-    snapshot.row_factory = sqlite3.Row
-    snapshot.execute("PRAGMA query_only=ON")
-    query_deadline = time.monotonic() + _QUERY_SECONDS
-    snapshot.set_progress_handler(lambda: int(time.monotonic() >= query_deadline), 1000)
-    return snapshot
 
 
 def _table_columns(snapshot: sqlite3.Connection, table: str) -> set[str]:

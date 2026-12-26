@@ -6,13 +6,14 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tokenometer.aggregate import summarize
 from tokenometer.capture import canonicalize
-from tokenometer.collectors.antigravity import collect, discover_roots
+from tokenometer.collectors.antigravity import _readonly_snapshot, collect, discover_roots
 from tokenometer.receipts import validate_receipt
 
 
@@ -626,6 +627,107 @@ class AntigravityCollectorTests(unittest.TestCase):
             self.assertEqual(receipt["timestamp_basis"], "unknown")
             self.assertEqual(receipt["schema"], "antigravity.protobuf.v1")
             self.assertEqual(receipt["observations"][0]["input"], 10)
+
+    def test_chunked_backup_keeps_one_wal_view_across_writer_commit(self):
+        # Start with a checkpointed WAL and more than one 256-page batch.
+        # An unpinned reader restarts at page one after the first commit.
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "chunked.db"
+            with closing(sqlite3.connect(path)) as writer:
+                writer.execute("PRAGMA page_size=32768")
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE records(v BLOB)")
+                writer.executemany("INSERT INTO records VALUES(zeroblob(32000))", [()] * 409)
+                writer.commit()
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                self.assertEqual(Path(str(path) + "-wal").stat().st_size, 0)
+                pages = writer.execute("PRAGMA page_count").fetchone()[0]
+                self.assertTrue(256 < pages <= 512)
+                progress = []
+                connect = sqlite3.connect
+
+                class Reader(sqlite3.Connection):
+                    def backup(self, target, **kwargs):
+                        original = kwargs["progress"]
+
+                        def step(status, remaining, total):
+                            original(status, remaining, total)
+                            progress.append((status, remaining, total))
+                            if len(progress) == 1:
+                                writer.execute("UPDATE records SET v=x'01' WHERE rowid=1")
+                                writer.commit()
+
+                        kwargs["progress"] = step
+                        return super().backup(target, **kwargs)
+
+                def instrument(database, **kwargs):
+                    if database != ":memory:":
+                        kwargs["factory"] = Reader
+                    return connect(database, **kwargs)
+
+                with patch("sqlite3.connect", side_effect=instrument), closing(_readonly_snapshot(path)) as snapshot:
+                    self.assertEqual(progress, [(sqlite3.SQLITE_OK, pages - 256, pages),
+                                                (sqlite3.SQLITE_DONE, 0, pages)])
+                    self.assertEqual(snapshot.execute("SELECT length(v) FROM records WHERE rowid=1").fetchone()[0], 32000)
+                self.assertEqual(writer.execute("SELECT length(v) FROM records WHERE rowid=1").fetchone()[0], 1)
+
+    def test_rollback_lock_retries_only_within_the_snapshot_deadline(self):
+        for release, budget in ((1.10, 5.0), (1.30, 0.5)):
+            with self.subTest(budget=budget), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "locked.db"
+                with closing(sqlite3.connect(path)) as writer:
+                    writer.execute("PRAGMA journal_mode=DELETE")
+                    writer.execute("CREATE TABLE records(v)")
+                    writer.execute("BEGIN EXCLUSIVE")
+                    clock = Mock()
+                    clock.monotonic.return_value = 0.0
+
+                    def advance(delay):
+                        self.assertGreater(delay, 0)
+                        self.assertLessEqual(delay, 0.025)
+                        clock.monotonic.return_value += delay
+                        self.assertLessEqual(clock.monotonic.return_value, budget)
+                        if clock.monotonic.return_value >= release:
+                            writer.rollback()
+
+                    clock.sleep.side_effect = advance
+                    with patch("tokenometer.collectors.antigravity.time", clock), patch.dict(
+                        os.environ, {"TOKENOMETER_ANTIGRAVITY_SNAPSHOT_TIMEOUT_SECONDS": str(budget)}
+                    ):
+                        if release < budget:
+                            with closing(_readonly_snapshot(path)) as snapshot:
+                                self.assertEqual(snapshot.execute("SELECT count(*) FROM records").fetchone()[0], 0)
+                            self.assertGreaterEqual(clock.monotonic.return_value, release)
+                        else:
+                            with self.assertRaises(TimeoutError):
+                                _readonly_snapshot(path)
+                            self.assertEqual(clock.monotonic.return_value, budget)
+                            self.assertTrue(writer.in_transaction)
+
+    def test_snapshot_failures_release_both_connections(self):
+        for failure in ("schema", "deadline", "destination"):
+            with self.subTest(failure=failure):
+                reader, target, clock = Mock(), Mock(), Mock()
+                clock.monotonic.return_value = 0
+                if failure == "schema":
+                    reader.execute.return_value.fetchone.side_effect = sqlite3.OperationalError("schema")
+                elif failure == "deadline":
+                    def delayed_backup(dest, **kw):
+                        clock.monotonic.return_value = 1000
+                        kw["progress"](0, 155, 411)
+                    reader.backup.side_effect = delayed_backup
+                else:
+                    target.execute.side_effect = sqlite3.OperationalError("destination")
+
+                def connect(database, **kwargs):
+                    return target if database == ":memory:" else reader
+
+                with patch("sqlite3.connect", side_effect=connect), patch(
+                    "tokenometer.collectors.antigravity.time", clock
+                ), self.assertRaises(TimeoutError if failure == "deadline" else sqlite3.OperationalError):
+                    _readonly_snapshot(Path("fixture.db"))
+                reader.close.assert_called_once_with()
+                target.close.assert_called_once_with()
 
     def test_wal_snapshot_is_readonly_and_cache_argument_never_stales(self):
         with tempfile.TemporaryDirectory() as temporary:
