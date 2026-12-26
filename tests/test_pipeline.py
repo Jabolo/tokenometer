@@ -103,8 +103,10 @@ class PipelineTests(unittest.TestCase):
             root=Path(tmp); ledger=root/'ledger/usage.sqlite3'; public=root/'web/data.json'; base=root/'runs'
             first=capture(base,[event()]); refresh(CONFIG,base,ledger,public,from_runs=[first])
             old_export=public.read_bytes()
-            with sqlite3.connect(ledger) as connection:
+            with contextlib.closing(sqlite3.connect(ledger)) as connection, connection:
                 connection.execute('DELETE FROM event_state')
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute('SELECT 1')
             with patch('tokenometer.pipeline.collect_capture') as collect:
                 with self.assertRaises(LedgerIntegrityError): refresh(CONFIG,base,ledger,public)
             collect.assert_not_called(); self.assertEqual(public.read_bytes(),old_export)

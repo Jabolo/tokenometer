@@ -332,3 +332,7 @@ source reference alone is not proof of identity because rows and databases can
 be replaced. Do not automatically merge or delete accepted historical events.
 Assess this separately with retained evidence, source identity/version semantics
 and explicit ambiguity handling before any incremental collector is enabled.
+
+### Report time and source reads
+
+The page shows the time the report was generated alongside the last successful read for each selected tool. A later partial attempt can contribute records while the last successful read remains older. Days and windows use the dataset timezone. The visitor's time is an additional display of the oldest selected successful read when all selected tools have one.
