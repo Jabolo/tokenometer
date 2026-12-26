@@ -336,3 +336,27 @@ and explicit ambiguity handling before any incremental collector is enabled.
 ### Report time and source reads
 
 The page shows the time the report was generated alongside the last successful read for each selected tool. A later partial attempt can contribute records while the last successful read remains older. Days and windows use the dataset timezone. The visitor's time is an additional display of the oldest selected successful read when all selected tools have one.
+
+### Large generation records
+
+The Antigravity reader can now read generation envelopes and their chat
+containers up to 24 MiB. Ordinary records and individual chat fields retain
+the 16 MiB limit. A container above 16 MiB can hold at most 65,536 fields.
+This permits recovery of a previously unreadable source of evidence while
+bounding memory and work on large containers.
+
+A newly readable large generation can confirm an event only when another
+record independently supports its identifiers, timing, model and counters.
+If it could add an event, change an identity or join conflicting observations,
+the reader reports a partial result and keeps the ordinary evidence separate.
+Check the generation diagnostics before attributing any change in coverage.
+This guard applies to newly supported large generations. The general historical
+identity risk described above still applies to ordinary records.
+
+A repeated retry in the same database may support a dated step when the
+generation omits its timestamp. The reader requires one dated main step,
+both message and response identifiers, a single generation chat with a main
+entry and consecutive retries, and identical raw counters and model evidence.
+It keeps the missing timestamps and retry positions in the receipt. Only the
+original step supplies the event time. An invalid timestamp, a copy in another
+database or a change to any counter fails this check.
