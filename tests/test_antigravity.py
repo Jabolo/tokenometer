@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import tracemalloc
 import hashlib
+from tokenometer.collectors import antigravity as a
 import json
 import os
 import sqlite3
@@ -801,6 +803,48 @@ class AntigravityCollectorTests(unittest.TestCase):
             self.assertNotIn((home / ".gemini" / "antigravity-browser-profile").resolve(), resolved)
             self.assertIn((app_root / "User" / "profiles" / "profile-b" / "globalStorage").resolve(), resolved)
 
+
+class GenerationLimits(unittest.TestCase):
+    def parse(self, blob):
+        scan=a._Scan()
+        rows=a._parse_generation_blob(blob, conversation_hash='a'*64,database_hash='b'*64,row_index=0,trajectory_timestamp=None,scan=scan)
+        return [r.vector() for r in rows],scan
+
+    def test_exact_record_size_keeps_usage(self):
+        original=_generation_metadata(_usage())
+        # Put a length-delimited opaque field beside a valid generation. It is
+        # synthetic padding to exercise a large record.
+        pad_len=(17 * 1024 * 1024 + 7)-len(original)-6
+        blob=original+_field_bytes(100,b'x'*pad_len)
+        self.assertEqual(len(blob),(17 * 1024 * 1024 + 7))
+        tracemalloc.start()
+        result,_=self.parse(blob)
+        _,peak=tracemalloc.get_traced_memory();tracemalloc.stop()
+        self.assertEqual(result,self.parse(original)[0])
+        self.assertEqual(result,[(10,3,2,20)])
+        self.assertLess(peak,2*1024*1024)
+
+    def test_limit_and_malformed(self):
+        with self.assertRaisesRegex(a._ProtoError,'too large'): a._decode_fields(b'x'*(a._PROTO_LIMIT+1))
+        with self.assertRaisesRegex(a._ProtoError,'truncated length'): a._decode_fields(b'\x0a\x05x')
+
+    def test_field_count_guard(self):
+        self.assertEqual(len(a._decode_fields(b'\x08\x01'*a._MAX_PROTO_FIELDS)),a._MAX_PROTO_FIELDS)
+        with self.assertRaisesRegex(a._ProtoError,'field limit'): a._decode_fields(b'\x08\x01'*(a._MAX_PROTO_FIELDS+1))
+
+    def test_nested_large_chat_preserves_counters(self):
+        base=_field_bytes(4,_usage())
+        padded=base+_field_bytes(100,b'x'*((17 * 1024 * 1024 + 7)-len(base)-10))
+        self.assertEqual(self.parse(_field_bytes(1,padded))[0],self.parse(_field_bytes(1,base))[0])
+
+    def test_sql_oversize_fails_closed_but_next_row_survives(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t)/'antigravity'
+            db=_make_trajectory(root,'synthetic',generations=[(0,b'x'*(a._PROTO_LIMIT+1)),(1,_generation_metadata(_usage()))]);db.close()
+            result=a.collect([root],datetime(2026,12,18,tzinfo=timezone.utc))
+            self.assertEqual(len(result.events),1)
+            self.assertEqual(result.stats['malformed_records'],1)
+            self.assertEqual(result.stats['failure_diagnostics'][0]['error_code'],'PROTO_BLOB_TOO_LARGE')
 
 if __name__ == "__main__":
     unittest.main()

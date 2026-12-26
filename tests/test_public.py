@@ -89,3 +89,43 @@ class PublicTests(unittest.TestCase):
         value=fixture();value['quality'].update(coverage_status='qualified',conflicted_events=1)
         result=public_snapshot(value)
         self.assertEqual(result['quality']['coverage_status'],'partial')
+
+    def test_mac_feed_requires_explicit_status_and_keeps_source_reads_separate(self):
+        from tokenometer.release_guard import validate_public_payload
+        value = fixture()
+        value['mac_feed'] = {'private': 'PRIVATE_CANARY'}
+        old = public_snapshot(value)
+        self.assertNotIn('mac_feed', old)
+        self.assertEqual(validate_public_payload(old), old)
+        for status in ('current', 'stale'):
+            feed = {'status': status, 'last_received_at': '2026-10-22T01:58:00Z'}
+            projected = public_snapshot(value, mac_feed=feed)
+            self.assertEqual(validate_public_payload(projected), projected)
+            self.assertEqual(projected.pop('mac_feed'), feed)
+            self.assertNotIn('PRIVATE_CANARY', json.dumps(projected))
+            self.assertEqual({**projected, 'generated_at': old['generated_at']}, old)
+
+    def test_mac_feed_is_strict_and_invalid_receipts_preserve_last_good_file(self):
+        from tokenometer.release_guard import validate_public_payload
+        feed = {'status': 'current', 'last_received_at': '2026-10-22T01:58:00Z'}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'data.json'
+            good = export_snapshot(fixture(), path, mac_feed=feed)
+            self.assertEqual(json.loads(path.read_text())['mac_feed'], feed)
+            before = path.read_bytes()
+            for malformed in [
+                {**feed, 'account': 'PRIVATE_CANARY'}, {'status': 'stale'},
+                {**feed, 'status': 'PRIVATE_CANARY'}, {**feed, 'status': True},
+                *({**feed, 'last_received_at': at} for at in (
+                    '2026-10-22T01:58:09Z', '2026-10-22T01:58:00.123456Z',
+                    '2026-02-31T23:59:00Z', '2026-10-22T01:58:00+00:00',
+                    '9999-12-31T23:59:00Z', None)),
+            ]:
+                with self.subTest(malformed=malformed):
+                    with self.assertRaises(ValueError):
+                        validate_public_payload({**good, 'mac_feed': malformed})
+                    with self.assertRaises(ValueError):
+                        export_snapshot(fixture(), path, mac_feed=malformed)
+                    self.assertEqual(path.read_bytes(), before)
+            with self.assertRaises(ValueError):
+                validate_public_payload({**good, 'mac_feed': None})

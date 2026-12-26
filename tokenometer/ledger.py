@@ -439,13 +439,17 @@ def _refresh_event_state(connection: sqlite3.Connection, touched: set[str] | Non
     connection.execute("DELETE FROM owner_conflict_keys")
 
 
-def ingest_runs(ledger_path: Path, run_paths: Sequence[Path]) -> dict:
+def ingest_runs(ledger_path: Path, run_paths: Sequence[Path], *, source_checkpoints=None) -> dict:
     """Ingest verified all-history snapshots atomically and idempotently.
 
     No source capture is modified. The ledger records private run locations,
     complete receipt versions, and run-to-event lineage. Repeated snapshots or
     copied run directories add no token totals; removed source files never
     delete already ingested events.
+
+    Pass source_checkpoints keyed by verified run ID to bind full snapshots
+    to private host and source cursors. Once enabled, registration is mandatory.
+    No attribution is fabricated for earlier captures.
     """
     if isinstance(run_paths, (str, bytes, Path)):
         raise TypeError("run_paths must be a sequence of capture paths")
@@ -517,6 +521,8 @@ def ingest_runs(ledger_path: Path, run_paths: Sequence[Path]) -> dict:
                     inserted_versions += added
                     linked_observations += linked
         _refresh_event_state(connection, touched)
+        from .source_coverage import register
+        register(connection, prepared_by_id, source_checkpoints)
         conflicted_keys = int(connection.execute(
             "SELECT COUNT(*) FROM event_state WHERE conflicted=1"
         ).fetchone()[0])
@@ -795,11 +801,13 @@ def _trusted_events(connection: sqlite3.Connection) -> list[UsageEvent]:
     return events
 
 
-def ledger_snapshot(ledger_path: Path, timezone: str = "Europe/Warsaw", reports=()) -> dict:
+def ledger_snapshot(ledger_path: Path, timezone: str = "Europe/Warsaw", reports=(),
+                    *, source_requirements=None) -> dict:
     """Return aggregate totals with explicit quality, provider scope and freshness.
 
     The result intentionally omits capture paths, source references, event keys,
-    session hashes, account fingerprints, and raw warning text.
+    session hashes, account fingerprints, and raw warning text. Registered
+    ledgers require an authoritative source_requirements inventory at export.
     """
     ledger = Path(ledger_path)
     connection = _connect(ledger, create=False)
@@ -814,6 +822,15 @@ def ledger_snapshot(ledger_path: Path, timezone: str = "Europe/Warsaw", reports=
             raise ValueError("Unsupported ledger schema version")
 
         _assert_projection_coverage(connection)
+        from . import source_coverage
+        coverage_rows = None
+        if source_requirements is not None or source_coverage.registered(connection):
+            if not source_requirements:
+                raise ValueError("Source requirements are mandatory for this ledger")
+            admission = source_coverage.inspect(connection, **source_requirements)
+            if not admission['eligible']:
+                raise ValueError("Source admission held: " + ", ".join(admission['gaps']))
+            coverage_rows = admission['rows']
         events = _trusted_events(connection)
         summary = summarize(events, timezone)
         run_rows = _load_runs(connection)
@@ -885,13 +902,29 @@ def ledger_snapshot(ledger_path: Path, timezone: str = "Europe/Warsaw", reports=
                 continue
 
             latest_run, latest_data = rows[-1]
+            current_ids = {latest_run['run_id']}
+            if coverage_rows is not None:
+                current_ids = {r['run_id'] for r in coverage_rows if r['source'].provider == provider}
+                # The joint cutoff can only be as fresh as the oldest required
+                # input, even while the other hosts continue to deliver.
+                latest_run, latest_data = min(
+                    (item for item in rows if item[0]['run_id'] in current_ids),
+                    key=lambda item: (source_coverage._instant(item[0]['cutoff']),
+                                      source_coverage._instant(item[0]['completed_at'])))
             latest = _provider_scope(latest_run, provider, latest_data)
+            if coverage_rows is not None and any(
+                    _provider_coverage_status(data['stats'], data['warnings']) != 'qualified'
+                    for run, data in rows if run['run_id'] in current_ids):
+                latest['coverage_status'] = 'partial'
             # A full capture can lose source visibility without losing trusted
             # ledger history. Compare identities, never snapshot token totals.
-            visible = {row[0] for row in connection.execute(
-                "SELECT DISTINCT event_key FROM run_events WHERE run_id=?",
-                (latest_run['run_id'],))}
-            cutoff_time = datetime.fromisoformat(latest_run['cutoff'].replace('Z', '+00:00'))
+            visible = {row[0] for run_id in current_ids for row in connection.execute(
+                "SELECT DISTINCT event_key FROM run_events WHERE run_id=?", (run_id,))}
+            # Visibility is checked through the newest active read. Using
+            # the older joint freshness date here could hide a dropped event
+            # on a host that continued collecting while another was offline.
+            cutoff_time = max(source_coverage._instant(run['cutoff']) for run, _ in rows
+                              if run['run_id'] in current_ids)
             # Unknown dates cannot be assigned to an older replay's cutoff.
             # They remain in totals and the separate undated coverage metrics.
             absent = [event for event in events if event.platform == provider
@@ -909,6 +942,8 @@ def ledger_snapshot(ledger_path: Path, timezone: str = "Europe/Warsaw", reports=
                 stats = provider_data.get("stats") if isinstance(provider_data.get("stats"), dict) else {}
                 if _safe_count(stats.get("errors")) == 0:
                     latest_success = (run, provider_data)
+            if coverage_rows is not None:
+                latest_success = (latest_run, latest_data)
             if latest_success:
                 successful_run, _ = latest_success
                 last_successful_cutoff = successful_run["cutoff"]
@@ -992,6 +1027,8 @@ def ledger_snapshot(ledger_path: Path, timezone: str = "Europe/Warsaw", reports=
         }
         from .agents import snapshot as agent_snapshot
         result['agents'] = agent_snapshot(connection)
+        if coverage_rows is not None:
+            source_coverage.agent_freshness(connection, coverage_rows, result['agents'])
         if supplemental:
             result['supplemental_daily'] = supplemental
         connection.execute("COMMIT")

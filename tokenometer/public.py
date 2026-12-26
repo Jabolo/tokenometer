@@ -39,7 +39,12 @@ def timestamp(value):
     return result
 
 
-def public_snapshot(snapshot, supplemental_daily=None):
+def public_snapshot(snapshot, supplemental_daily=None, *, mac_feed=None):
+    """Include only an explicitly supplied, verified receiver status.
+
+    The caller owns feed policy and rounds the last durable receipt down to
+    a UTC minute. Neither a source cutoff nor report generation proves receipt.
+    """
     if supplemental_daily is None:
         supplemental_daily = snapshot.get('supplemental_daily')
     summary=snapshot['summary']; zone=summary['timezone']; ZoneInfo(zone)
@@ -101,6 +106,9 @@ def public_snapshot(snapshot, supplemental_daily=None):
             'undated_totals':undated,'dated_totals':dated,
             'source_errors':sum(p['source_errors'] for p in providers.values()),
             'note':'Recorded local history. Some history may be missing. Reused context is included; reasoning is part of output.'}}
+    if mac_feed is not None:
+        from .release_guard import validate_mac_feed
+        result['mac_feed'] = validate_mac_feed(mac_feed, result['generated_at'])
     if 'history_audit' in snapshot:
         from .release_guard import validate_history_audit
         result['history_audit'] = validate_history_audit(snapshot['history_audit'], providers)
@@ -119,8 +127,8 @@ def public_snapshot(snapshot, supplemental_daily=None):
     return result
 
 
-def export_snapshot(snapshot, path:Path, supplemental_daily=None):
-    value=public_snapshot(snapshot, supplemental_daily=supplemental_daily)
+def export_snapshot(snapshot, path:Path, supplemental_daily=None, *, mac_feed=None):
+    value=public_snapshot(snapshot, supplemental_daily=supplemental_daily, mac_feed=mac_feed)
     path=Path(path)
     if path.is_symlink() or path.parent.is_symlink(): raise ValueError('Public output may not be a symlink')
     path.parent.mkdir(parents=True,exist_ok=True)

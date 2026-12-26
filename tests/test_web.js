@@ -80,6 +80,7 @@ test('supplements reject overlap, incomplete days, unsafe data and ambiguous loc
 function withAgentMetrics(source=saved){
   const payload=structuredClone(source);
   // These scenarios pin a historical clock independently of later reports.
+  delete payload.mac_feed;
   delete payload.supplemental_daily;
   // Pin the comparison's successful read; latest cutoffs still cover saved daily rows.
   for(const provider of Object.values(payload.providers)){
@@ -323,4 +324,39 @@ test('freshness labels separate dataset clock from visitor clock and hide local 
   app.run('data.providers.codex.latest_cutoff=null;data.providers.codex.last_successful_cutoff=null;renderFreshness()');
   assert.equal(app.node('local-read-time').hidden,true);
   assert.equal(app.node('local-read-time').textContent,'');
+});
+
+test('Mac receipt and generation stay in UTC across visitor zones and clear on legacy reload',()=>{
+  const payload=withAgentMetrics();
+  payload.generated_at='2026-10-25T01:04:59.600000Z';
+  payload.mac_feed={last_received_at:'2026-10-24T23:58:00Z',status:'stale'};
+  for(const zone of ['Europe/Warsaw','America/Los_Angeles','Asia/Tokyo']){
+    const app=runtime(payload,undefined,zone);
+    app.run('validPayload(data);renderFreshness();renderFeed()');
+    const original=app.node('collected-label').textContent;
+    const node=app.node('mac-feed');
+    assert.equal(node.hidden,false);
+    assert.equal(app.node('legacy-cadence').hidden,true);
+    assert.match(node.textContent,/Report generated 25 Oct 2026 01:04 UTC.*Mac feed stale at generation.*Last received 24 Oct 2026 23:58 UTC/);
+    app.run("data.mac_feed.status='current';data.mac_feed.last_received_at='2026-10-25T01:04:00Z';validPayload(data);renderFreshness();renderFeed()");
+    assert.match(node.textContent,/Mac feed current at generation.*Last received 25 Oct 2026 01:04 UTC/);
+    assert.equal(app.node('collected-label').textContent,original);
+    app.run('delete data.mac_feed;validPayload(data);renderFreshness();renderFeed()');
+    assert.equal(node.hidden,true);
+    assert.equal(app.node('legacy-cadence').hidden,false);
+    assert.equal(node.textContent,'');
+  }
+});
+test('Mac feed rejects identifiers, extra fields, malformed, precise or future receipt times',()=>{
+  const feed={last_received_at:'2026-10-23T09:30:00Z',status:'current'};
+  for(const bad of [
+    null,{},['current'],{status:'stale'},{...feed,account:'PRIVATE'},
+    {...feed,status:'PRIVATE'}, {...feed,status:true},
+    ...[null,'2026-10-23T09:31:00Z','2026-10-23T09:29:59Z','2026-10-23T09:29:00.000001Z',
+        '2026-10-23T09:29:00+00:00','2026-02-30T01:00:00Z','0000-01-01T00:00:00Z']
+      .map(last_received_at=>({...feed,last_received_at}))
+  ]){
+    const value=withAgentMetrics();value.mac_feed=bad;
+    assert.throws(()=>runtime(value).run('validPayload(data)'),/Invalid aggregate data/);
+  }
 });
