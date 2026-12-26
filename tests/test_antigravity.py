@@ -949,6 +949,7 @@ class AntigravityCollectorTests(unittest.TestCase):
             validate_receipt(event)
             self.assertEqual(old.stats["errors"], 1)
             self.assertEqual(new.stats["errors"], 0)
+            self.assertEqual(new.stats.get("timestamp_parse_errors", 0), 0)
             for attr in ("key", "timestamp", "model", "session_key", "session_aliases",
                          "fresh_input", "cache_read", "cache_write", "output", "reasoning"):
                 self.assertEqual(getattr(event, attr), getattr(original, attr))
@@ -995,6 +996,25 @@ class AntigravityCollectorTests(unittest.TestCase):
                     new = collect(roots, self.cutoff)
                 self.assertEqual(new.events, old.events)
                 self.assertEqual(new.stats["quarantined_generation_groups"], 1)
+
+    def test_repeated_sql_indices_do_not_join_two_undated_chats(self):
+        from tokenometer.collectors import antigravity as ag
+
+        usage = _usage()
+        prefix = _field_bytes(2, b"x" * 256)
+        main = prefix + _field_bytes(1, _field_bytes(4, usage))
+        retry = prefix + _field_bytes(1, _field_bytes(17, _retry(usage)))
+        for first, second in ((7, 7), (-1, 0), (7, 8)):
+            with self.subTest(indices=(first, second)), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                _make_trajectory(root, "session", steps=[(1, _step_metadata(usage))],
+                                 generations=[(first, main), (second, retry)]).close()
+                with patch.object(ag, "_PROTO_LIMIT", 256):
+                    new = collect([root], self.cutoff)
+                self.assertEqual(new.stats["errors"], 1)
+                event, = new.events
+                validate_receipt(event)
+                self.assertEqual(len(event.counter_receipt["observations"]), 1)
 
     def test_large_generation_preserves_limits_and_rejects_malformed_tail(self):
         from tokenometer.collectors import antigravity as ag

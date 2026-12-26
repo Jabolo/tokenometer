@@ -196,7 +196,7 @@ class _Observation:
     model_enum_id: int | None
     provider_enum_id: int | None
     recovered_generation_bytes: int = 0
-    undated_retry_chat: int | None = None
+    undated_retry_chat: object | None = None
 
     def vector(self) -> tuple[int, int, int, int]:
         return tuple(self.counters[name] for name in _COUNTER_NAMES)  # type: ignore[return-value]
@@ -660,7 +660,7 @@ def _parse_generation_blob(
             info_fields = _decode_fields(bytes(info))
             has_time_field |= any(item.number == 4 for item in info_fields)
             generation_time = _timestamp(info_fields, 4) or generation_time
-        if generation_infos and generation_time is None:
+        if has_time_field and generation_time is None:
             scan.stats["timestamp_parse_errors"] += 1
         timestamp_source = "gen_metadata" if generation_time is not None else "undated"
         timestamp_fallback_available = generation_time is None and trajectory_timestamp is not None
@@ -702,11 +702,14 @@ def _parse_generation_blob(
             )
         )
         if len(blob) > _PROTO_LIMIT:
+            # SQLite idx values can repeat or collide with fallback indexes.
+            # This private marker exists only for this parsed chat.
+            chat_marker = object()
             for record in result[first_record:]:
                 record.recovered_generation_bytes = len(blob)
                 # A missing optional timestamp differs from an invalid one.
                 if not has_time_field:
-                    record.undated_retry_chat = chat_index
+                    record.undated_retry_chat = chat_marker
     return result
 
 
@@ -1290,7 +1293,7 @@ def _corroborating_retries(
     for record in recovered:
         if (record.source != "gen_metadata" or record.database_hash != step.database_hash
                 or record.source_index != main.source_index
-                or record.undated_retry_chat != main.undated_retry_chat
+                or record.undated_retry_chat is not main.undated_retry_chat
                 or record.timestamp is not None):
             return False
         facts = _recovery_facts(record)
