@@ -538,6 +538,32 @@ class LedgerTests(unittest.TestCase):
             self.assertNotIn("PRIVATE_WARNING_TEXT", rendered)
             self.assertNotIn("/private/history", rendered)
 
+    def test_provider_freshness_orders_whole_and_fractional_seconds(self):
+        whole = "2026-10-24T12:00:00Z"
+        fractional = "2026-10-24T12:00:00.000001Z"
+        for first_errors, last_errors, successful_cutoff in ((0, 1, whole), (1, 0, fractional)):
+            with self.subTest(last_errors=last_errors), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                first = make_run(root / "runs", [], cutoff=CUTOFF, errors={"codex": first_errors})
+                last = make_run(root / "runs", [], cutoff=CUTOFF.replace(microsecond=1),
+                                errors={"codex": last_errors})
+                rewrite_collection_file(first, lambda c: c.update(completed_at="2026-10-24T12:00:01Z"))
+                rewrite_collection_file(last, lambda c: c.update(completed_at="2026-10-24T12:00:01.000001Z"))
+
+                ledger = root / "usage.sqlite3"
+                ingest_runs(ledger, [last, first])
+                provider = ledger_snapshot(ledger)["providers"]["codex"]
+                expected = {
+                    "latest_capture_completed_at": "2026-10-24T12:00:01.000001Z",
+                    "latest_cutoff": fractional,
+                    "last_successful_cutoff": successful_cutoff,
+                    "errors": last_errors,
+                    "execution_status": "partial" if last_errors else "complete",
+                }
+                for field, value in expected.items():
+                    with self.subTest(field=field):
+                        self.assertEqual(provider[field], value)
+
     def test_provider_scope_status_and_file_counts_use_provider_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

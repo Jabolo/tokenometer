@@ -854,7 +854,9 @@ def ledger_snapshot(ledger_path: Path, timezone: str = "Europe/Warsaw", reports=
         latest_provider_errors = {}
         for provider in PROVIDERS:
             rows = sorted(captures[provider], key=lambda item: (
-                item[0]["completed_at"], item[0]["cutoff"], item[0]["run_id"]
+                datetime.fromisoformat(item[0]["completed_at"].replace("Z", "+00:00")),
+                datetime.fromisoformat(item[0]["cutoff"].replace("Z", "+00:00")),
+                item[0]["run_id"],
             ))
             if not rows:
                 any_unobserved = True

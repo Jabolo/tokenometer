@@ -145,6 +145,25 @@ class PublicationTests(unittest.TestCase):
             with self.subTest(state=state):
                 self.assertFalse(self.decide(rows, {1: jobs}))
 
+    def test_completed_jobs_with_unfinished_steps_block_recovery(self):
+        rows = self.history(self.run_record(conclusion="success"))
+        for pending in (None, "recovery", "check", "deploy"):
+            with self.subTest(pending=pending):
+                jobs = self.jobs(deploy="success", upload="skipped", verify="skipped")
+                if pending is not None:
+                    job = next(job for job in jobs if job["name"] == pending)
+                    job["steps"][-1].update(status="in_progress", conclusion=None)
+                self.assertEqual(self.decide(rows, {1: jobs}), pending is None)
+
+    def test_completed_step_without_result_blocks_recovery(self):
+        rows = self.history(self.run_record(conclusion="success"))
+        for name in ("recovery", "check", "deploy"):
+            with self.subTest(job=name):
+                jobs = self.jobs(deploy="success", upload="skipped", verify="skipped")
+                job = next(job for job in jobs if job["name"] == name)
+                job["steps"][-1].update(conclusion=None)
+                self.assertFalse(self.decide(rows, {1: jobs}))
+
     def test_snapshot_type_drift(self):
         for value in (True, 1.0):
             latest = self.history()

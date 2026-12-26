@@ -121,7 +121,10 @@ def _retry_allowed(runs: list[dict], *, sha: str, current_run: int, read_jobs) -
                     or job["id"] in seen_jobs or job.get("head_branch", "main") != "main"
                     or job["head_sha"] != sha or job["status"] != "completed"
                     or name not in {"recovery", "check", "deploy"} or job["conclusion"] not in terminal | {"skipped"}
-                    or not isinstance(job["steps"], list) or (job["conclusion"] == "skipped" and job["steps"])):
+                    or not isinstance(job["steps"], list)
+                    or any(step["status"] != "completed" or step["conclusion"] not in terminal | {"skipped"}
+                           for step in job["steps"])
+                    or (job["conclusion"] == "skipped" and job["steps"])):
                 return False
             seen_jobs.add(job["id"])
             groups[number][name] = job
