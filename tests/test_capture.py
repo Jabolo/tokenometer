@@ -231,7 +231,11 @@ class ReviewRegressionTests(unittest.TestCase):
 
     def test_unsafe_existing_output_directory_refused_without_chmod(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)/'unsafe';root.mkdir(mode=0o755)
+            root=Path(tmp)/'unsafe'
+            root.mkdir()
+            # A restrictive umask can turn mkdir(0755) into a private directory.
+            # Set the mode only on this fixture, inside its private temporary parent.
+            root.chmod(0o755)
             with self.assertRaises(ValueError):self.make_run(root)
             self.assertEqual(root.stat().st_mode & 0o777,0o755)
 

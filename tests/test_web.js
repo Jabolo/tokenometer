@@ -319,8 +319,81 @@ test('freshness labels separate dataset clock from visitor clock and hide local 
   const app=runtime(saved,undefined,'Asia/Tokyo');
   app.run("renderFreshness()");
   assert.match(app.node('collected-label').textContent,/\(UTC\).*through.*UTC/);
-  assert.match(app.node('local-read-time').textContent,/Source read in your time:.*Asia\/Tokyo/);
+  assert.match(app.node('local-read-time').textContent,/Oldest successful source read in your time:.*Asia\/Tokyo/);
   app.run('data.providers.codex.latest_cutoff=null;data.providers.codex.last_successful_cutoff=null;renderFreshness()');
   assert.equal(app.node('local-read-time').hidden,true);
   assert.equal(app.node('local-read-time').textContent,'');
+});
+
+test('fresh report and partial provider read are distinct from the last successful read',()=>{
+  const data=structuredClone(saved);
+  data.timezone='UTC';
+  data.generated_at='2026-12-26T13:34:19Z';
+  Object.assign(data.providers.codex,{execution_status:'complete',latest_cutoff:'2026-12-26T12:53:11Z',last_successful_cutoff:'2026-12-26T12:53:11Z'});
+  Object.assign(data.providers.antigravity,{execution_status:'partial',latest_cutoff:'2026-12-26T12:53:11Z',last_successful_cutoff:'2026-11-19T09:06:19Z'});
+  const app=runtime(data);
+  const original=app.run('JSON.stringify(selectedTotals())');
+  app.run('renderFreshness()');
+  assert.match(app.node('report-generated').textContent,/Report generated .*26 Dec 2026.*13:34:19.*UTC/);
+  const lines=app.node('collected-label').textContent.split('\n');
+  assert.equal(lines.length,2);
+  assert.match(lines[0],/Codex.*through .*26 Dec 2026.*12:53:11/);
+  assert.match(lines[1],/Antigravity.*partial read .*26 Dec 2026.*last successful read through .*19 Nov 2026.*09:06:19/i);
+  assert.doesNotMatch(lines.join(' '),/Updated \d+ days ago/);
+  assert.equal(app.run('JSON.stringify(selectedTotals())'),original);
+  app.run("platform='codex';renderFreshness()");
+  assert.doesNotMatch(app.node('collected-label').textContent,/Antigravity|19 Nov/);
+  assert.doesNotMatch(app.node('local-read-time').textContent,/19 Nov/);
+});
+
+test('missing success or unavailable diagnostics never promote an attempt to a successful read',()=>{
+  const app=runtime();
+  for(const status of ['partial','unknown','unobserved']) {
+    app.run(`platform='antigravity';Object.assign(data.providers.antigravity,{execution_status:'${status}',latest_cutoff:'2026-12-26T12:53:11Z',last_successful_cutoff:null});renderFreshness()`);
+    const statusText=app.node('collected-label').textContent;
+    assert.doesNotMatch(statusText,/through/);
+    assert.match(statusText,/no successful read/i);
+    assert.equal(app.node('local-read-time').hidden,true);
+  }
+});
+
+test('a future read is flagged in the visible source line, with no invented local read time',()=>{
+  const app=runtime();
+  app.run("platform='codex';data.providers.codex.last_successful_cutoff='2999-01-01T10:00:00Z';renderFreshness()");
+  assert.match(app.node('collected-label').textContent,/Source read time is in the future/);
+  assert.equal(app.node('local-read-time').hidden,true);
+});
+
+test('the headline qualifies incomplete coverage and breaks down exactly the selected total',()=>{
+  const fixture=withSupplement();
+  fixture.providers.antigravity.execution_status='partial';
+  fixture.providers.antigravity.coverage_status='partial';
+  fixture.providers.codex.coverage_status='qualified';
+  fixture.providers.codex.execution_status='complete';
+  fixture.quality.coverage_status='partial';
+  const app=runtime(fixture);
+  const number=new Intl.NumberFormat('en-US');
+  for(const name of ['all','codex','antigravity','all']){
+    app.run("platform='"+name+"';renderFreshness()");
+    const summary=app.node('coverage-label').textContent;
+    const values=app.node('total-components').textContent;
+    if(name!=='codex')assert.match(summary,/Partial history/);
+    else assert.doesNotMatch(summary,/Antigravity|partial read/i);
+    assert.match(summary,/accounts|history/i);
+    const total=app.run('selectedTotals().total');
+    assert.match(values,new RegExp('Total +'+number.format(total)+'$'));
+    if(name==='antigravity') assert.doesNotMatch(values,/Codex|12,345/);
+    else assert.ok(values.includes('Codex daily reports  12,345'));
+    if(name==='codex')assert.doesNotMatch(values,/Antigravity/);
+    else assert.ok(values.includes('Antigravity  '+number.format(fixture.providers.antigravity.totals.total)));
+    assert.doesNotMatch(app.node('collected-label').title,/Updated \d+ days ago/);
+  }
+});
+test('a later report never implies a new successful read or full historical coverage',()=>{
+  const app=runtime();
+  app.run("platform='antigravity';data.supplemental_daily=[];Object.assign(data.providers.antigravity,{execution_status:'unknown',coverage_status:'partial',last_successful_cutoff:null});renderFreshness()");
+  assert.match(app.node('coverage-label').textContent,/Partial history/);
+  assert.match(app.node('collected-label').textContent,/no successful read/);
+  assert.doesNotMatch(app.node('total-components').textContent,/daily reports/);
+  assert.doesNotMatch(app.node('coverage-label').textContent,/complete history|all accounts covered/i);
 });

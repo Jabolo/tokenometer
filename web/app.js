@@ -147,13 +147,44 @@ function visitorTimeText(value,zone=Intl.DateTimeFormat().resolvedOptions().time
 function dayBasisText() {
   return `Days use ${data.timezone}, midnight to midnight. Dates stay the same when you travel.`;
 }
+function sourceReadLine(source) {
+  const cutoff=successfulCutoff(source);
+  const fields=[`${source.label} (${data.timezone})`];
+  if(source.execution_status==='partial') {
+    fields.push(source.latest_cutoff?`partial read ${timeText(source.latest_cutoff)}`:'partial read');
+  } else if(source.execution_status==='unobserved')fields.push('no observation');
+  else if(source.execution_status!=='complete')fields.push('read diagnostics unavailable');
+  if(cutoff&&Date.parse(cutoff)>Date.now())fields.push('Source read time is in the future');
+  else if(cutoff)fields.push(`last successful read through ${timeText(cutoff)}`);
+  else fields.push('no successful read recorded');
+  if(source.coverage_status==='partial')fields.push('partial history');
+  return fields.join(' · ');
+}
+function renderCountDetails(sources) {
+  const partial=sources.some(source=>source.coverage_status!=='qualified'||source.execution_status!=='complete')
+    ||(platform==='all'&&data.quality.coverage_status==='partial');
+  const label=$('coverage-label');
+  label.textContent=partial?'Partial history · Some usage may be missing.':'History across accounts may be incomplete.';
+  label.setAttribute('data-partial',String(partial));
+  const parts=sources.map(source=>source.label+'  '+number.format(source.totals.total));
+  if(selectedProviders().includes('codex')&&data.supplemental_daily?.length) {
+    const reports=data.supplemental_daily.reduce((sum,row)=>sum+row.total,0);
+    parts.push('Codex daily reports  '+number.format(reports));
+  }
+  parts.push('Total  '+number.format(selectedTotals().total));
+  $('total-components').textContent=parts.join('\n');
+}
 function renderFreshness() {
-  const reads=selectedProviders().map(name=>successfulCutoff(data.providers[name]));
-  const oldest=reads.every(Boolean)?reads.slice().sort((a,b)=>Date.parse(a)-Date.parse(b))[0]:null;
-  $('collected-label').textContent=freshnessSummary()+` (${data.timezone})`+(oldest?` · through ${timeText(oldest)}`:'');
-  $('local-read-time').textContent=oldest?`Source read in your time: ${visitorTimeText(oldest)}.`:'';
+  const sources=selectedProviders().map(name=>data.providers[name]);
+  renderCountDetails(sources);
+  const reads=sources.map(successfulCutoff);
+  const oldest=reads.every(value=>value&&Date.parse(value)<=Date.now())?reads.slice().sort((a,b)=>Date.parse(a)-Date.parse(b))[0]:null;
+  $('report-generated').textContent=`Report generated ${timeText(data.generated_at)}`;
+  $('collected-label').textContent=sources.map(sourceReadLine).join('\n');
+  const label=reads.length>1?'Oldest successful source read in your time':'Source read in your time';
+  $('local-read-time').textContent=oldest?`${label}: ${visitorTimeText(oldest)}.`:'';
   $('local-read-time').hidden=!oldest;
-  $('collected-label').title=selectedProviders().map(name=>`${data.providers[name].label}: successful read ${timeText(successfulCutoff(data.providers[name]))}`).join(' · ');
+  $('collected-label').title=$('collected-label').textContent;
 }
 function renderAgentStats() {
   const section=$('agent-stats'),details=$('agent-details');
