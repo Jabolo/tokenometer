@@ -54,11 +54,15 @@ function validPayload(value) {
       } else if(!utcTimestamp(metric.observed_at)||Date.parse(metric.observed_at)>Date.parse(value.generated_at)||(name==='codex'&&(!utcTimestamp(metric.cutoff)||Date.parse(metric.cutoff)>Date.parse(metric.observed_at))))fail();
     }
   }
-  const seen=new Set();
+  const seen=new Set(),cutoffDays=new Map();
   for(const row of value.daily){
     if(!row||!day(row.date)||!['codex','antigravity'].includes(row.platform)||!totals(row)||!count(row.events)||!row.events||seen.has(row.date+row.platform))fail();
     seen.add(row.date+row.platform);
-    if(value.providers[row.platform].latest_cutoff&&row.date>localDay(value.providers[row.platform].latest_cutoff,value.timezone))fail();
+    const cutoff=value.providers[row.platform].latest_cutoff;
+    if(cutoff) {
+      if(!cutoffDays.has(row.platform))cutoffDays.set(row.platform,localDay(cutoff,value.timezone));
+      if(row.date>cutoffDays.get(row.platform))fail();
+    }
   }
   const q=value.quality;
   if(!['qualified','partial'].includes(q.coverage_status)||!count(q.conflicted_events)||!count(q.undated_events)||!count(q.source_errors)||!totals(q.undated_totals)||!totals(q.dated_totals))fail();
@@ -109,7 +113,7 @@ function dailyRows() {
   }
   if(selectedProviders().includes('codex'))for(const row of data.supplemental_daily||[]) {
     if(!result.has(row.date))result.set(row.date,{date:row.date,codex:0,antigravity:0,total:0,observed:[]});
-    const day=result.get(row.date);day.codex+=row.total;day.total+=row.total;day.observed.push('codex');
+    const day=result.get(row.date);day.report=true;day.codex+=row.total;day.total+=row.total;day.observed.push('codex');
   }
   return result;
 }
@@ -121,7 +125,7 @@ function selectedTotals() {
 }
 function chosenCutoff() {return selectedProviders().map(name=>data.providers[name].latest_cutoff).filter(Boolean).sort().at(-1);}
 function successfulCutoff(source) {
-  return source.last_successful_cutoff || (source.execution_status==='complete'?source.latest_cutoff:null);
+  return source.last_successful_cutoff || (source.execution_status==='complete'&&source.source_errors===0?source.latest_cutoff:null);
 }
 function relativeReadTime(cutoff,now=new Date(),zone=data.timezone) {
   if(!cutoff)return 'No successful source read yet';
@@ -147,15 +151,34 @@ function visitorTimeText(value,zone=Intl.DateTimeFormat().resolvedOptions().time
 function dayBasisText() {
   return `Days use ${data.timezone}, midnight to midnight. Dates stay the same when you travel.`;
 }
+// Date.parse truncates sub-millisecond digits. Keep the original UTC fraction.
+function fraction(value) {
+  return (value?.match(/\.(\d+)Z$/)?.[1]||'').replace(/0+$/,'');
+}
+function compareReads(a,b) {
+  const delta=Date.parse(a)-Date.parse(b);
+  if(delta!==0)return delta;
+  const x=fraction(a),y=fraction(b);
+  return x===y?0:x<y?-1:1;
+}
+function preciseRead(value) {
+  const digits=fraction(value);
+  return digits?timeText(value).replace(/\d{2}:\d{2}:\d{2}/,stamp=>stamp+'.'+digits):timeText(value);
+}
+function errorCount(source) {
+  return source.source_errors+' source error'+(source.source_errors===1?'':'s');
+}
 function sourceReadLine(source) {
   const cutoff=successfulCutoff(source);
   const fields=[`${source.label} (${data.timezone})`];
   if(source.execution_status==='partial') {
-    fields.push(source.latest_cutoff?`partial read ${timeText(source.latest_cutoff)}`:'partial read');
+    fields.push(source.latest_cutoff?`partial read ${preciseRead(source.latest_cutoff)}`:'partial read');
   } else if(source.execution_status==='unobserved')fields.push('no observation');
   else if(source.execution_status!=='complete')fields.push('read diagnostics unavailable');
+  else if(cutoff&&compareReads(source.latest_cutoff,cutoff)>0)fields.push(`newer attempt ${preciseRead(source.latest_cutoff)}`);
+  if(source.source_errors)fields.push(errorCount(source));
   if(cutoff&&Date.parse(cutoff)>Date.now())fields.push('Source read time is in the future');
-  else if(cutoff)fields.push(`last successful read through ${timeText(cutoff)}`);
+  else if(cutoff)fields.push(`last successful read through ${preciseRead(cutoff)}`);
   else fields.push('no successful read recorded');
   if(source.coverage_status==='partial')fields.push('partial history');
   return fields.join(' · ');
@@ -164,7 +187,7 @@ function renderCountDetails(sources) {
   const partial=sources.some(source=>source.coverage_status!=='qualified'||source.execution_status!=='complete')
     ||(platform==='all'&&data.quality.coverage_status==='partial');
   const label=$('coverage-label');
-  label.textContent=partial?'Partial history · Some usage may be missing.':'History across accounts may be incomplete.';
+  label.textContent=partial?'Partial history':'Account history may be incomplete.';
   label.setAttribute('data-partial',String(partial));
   const parts=sources.map(source=>source.label+'  '+number.format(source.totals.total));
   if(selectedProviders().includes('codex')&&data.supplemental_daily?.length) {
@@ -174,11 +197,42 @@ function renderCountDetails(sources) {
   parts.push('Total  '+number.format(selectedTotals().total));
   $('total-components').textContent=parts.join('\n');
 }
+// Keep attempts separate from successful reads, even when both occurred today.
+function readSummary(sources,now=new Date()) {
+  const reads=sources.map(successfulCutoff);
+  const same=reads.every(value=>value===reads[0]||compareReads(value,reads[0])===0);
+  const minutes=reads.filter(Boolean).map(value=>Math.floor(Date.parse(value)/60000));
+  const showSeconds=!same&&new Set(minutes).size<minutes.length;
+  const describe=value=>{
+    if(!value)return 'no successful read';
+    if(Date.parse(value)>now.getTime())return 'read time in the future';
+    const stamp=showSeconds?preciseRead(value):timeText(value).replace(/(\d{2}:\d{2}):\d{2}/,'$1');
+    const age=relativeReadTime(value,now).replace(/^Updated /,'');
+    return age==='today'?stamp:`${stamp} (${age})`;
+  };
+  const issues=sources.flatMap(source=>{
+    const state={partial:'partial read',unknown:'diagnostics unavailable',unobserved:'unobserved'}[source.execution_status];
+    const warning=[state,source.source_errors?errorCount(source):''].filter(Boolean).join(', ')||
+      (compareReads(source.latest_cutoff,successfulCutoff(source))>0?'newer attempt':'');
+    return warning?[source.label+' '+warning]:[];
+  });
+  if(reads.every(value=>!value))return [...issues,'No successful read'].join(' · ');
+  if(same&&Date.parse(reads[0])>now.getTime())return [...issues,'Source read time in the future'].join(' · ');
+  const stamp=same?(issues.length?'Last successful read · ':'Read · ')+describe(reads[0]):
+    (reads.every(v=>v&&Date.parse(v)<=now.getTime())?'Successful reads · ':'')+sources.map((source,i)=>source.label+' '+describe(reads[i])).join(' · ');
+  return [...issues,stamp].join(' · ');
+}
 function renderFreshness() {
   const sources=selectedProviders().map(name=>data.providers[name]);
   renderCountDetails(sources);
+  const summary=readSummary(sources);
+  $('read-summary').textContent=summary;
+  $('read-summary').setAttribute('data-warning',String(sources.some(source=>{
+    const value=successfulCutoff(source);
+    return !value||compareReads(source.latest_cutoff,value)>0||Date.parse(value)>Date.now()||Date.now()-Date.parse(value)>48*60*60*1000||source.execution_status!=='complete'||source.source_errors>0;
+  })));
   const reads=sources.map(successfulCutoff);
-  const oldest=reads.every(value=>value&&Date.parse(value)<=Date.now())?reads.slice().sort((a,b)=>Date.parse(a)-Date.parse(b))[0]:null;
+  const oldest=reads.every(value=>value&&Date.parse(value)<=Date.now())?reads.slice().sort(compareReads)[0]:null;
   $('report-generated').textContent=`Report generated ${timeText(data.generated_at)}`;
   $('collected-label').textContent=sources.map(sourceReadLine).join('\n');
   const label=reads.length>1?'Oldest successful source read in your time':'Source read in your time';
@@ -223,12 +277,14 @@ function timeText(value) {
   if(!value)return 'not yet read';
   return new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',timeZone:data.timezone,timeZoneName:'short'}).format(new Date(value));
 }
-function showDay(text,rows) {
-  chosenDate=text;
+function showDay(text,rows,preview=false) {
+  if(!preview)chosenDate=text;
   const day=rows.get(text);
   $('selected-date').textContent=dateText(text)+` · ${data.timezone}`+(text===windowEnd()?' · partial day':'');
   $('selected-total').textContent=day?number.format(day.total)+' recorded tokens':`No saved record for this ${data.timezone} day`;
   $('selected-tools').textContent=platform==='all'&&day ? ['codex','antigravity'].map(name=>`${data.providers[name].label} ${day.observed.includes(name)?short.format(day[name]):'no record'}`).join(' · ') : '';
+  if(day?.report)$('selected-tools').textContent+=($('selected-tools').textContent?' · ':'')+'Codex daily report';
+  if(preview)return;
   $('previous-day').disabled=plotted.indexOf(text)<=0;
   $('next-day').disabled=plotted.indexOf(text)>=plotted.length-1;
   document.querySelectorAll('.day-bar').forEach(node=>{
@@ -246,6 +302,7 @@ function renderBars(rows) {
   plotted=days;
   const peak=Math.max(0,...days.map(day=>rows.get(day)?.total||0)),max=Math.max(1,peak);
   const chart=$('bars');chart.replaceChildren();
+  chart.onpointerleave=()=>{if(chosenDate)showDay(chosenDate,rows);};
   const description=svg('desc');description.textContent=`Daily recorded volume from ${dateText(start)} to ${dateText(end)}. Use arrow keys between days.`;chart.append(description);
   for(const y of [20,110,200])chart.append(svg('line',{x1:0,x2:1000,y1:y,y2:y,class:'gridline'}));
   const width=1000/days.length, gap=Math.min(3,width*.25);
@@ -258,9 +315,11 @@ function renderBars(rows) {
       group.append(svg('rect',{x:index*width+gap/2,y,width:Math.max(.2,width-gap),height,class:'bar-'+name,rx:1}));
     }
     group.append(svg('rect',{x:index*width,y:0,width,height:215,class:'hit'}));
-    group.addEventListener('pointerenter',()=>showDay(day,rows));
+    group.addEventListener('pointerenter',event=>{
+      if(event.pointerType==='mouse'&&!chart.querySelector('.day-bar:focus-visible'))showDay(day,rows,true);
+    });
     group.addEventListener('focus',()=>showDay(day,rows));
-    group.addEventListener('click',()=>{chosenDate=day;showDay(day,rows);});
+    group.addEventListener('click',()=>{group.focus({preventScroll:true});showDay(day,rows);});
     group.addEventListener('keydown',event=>{
       if(event.key==='Enter'||event.key===' '){event.preventDefault();chosenDate=day;showDay(day,rows);}
       const step=event.key==='ArrowRight'?1:event.key==='ArrowLeft'?-1:0;
@@ -296,7 +355,7 @@ function renderCalendar(rows) {
   }
   for(const [text,row] of [['M',0],['W',2],['F',4]]) {const node=svg('text',{x:5,y:36+row*18,class:'calendar-label'});node.textContent=text;chart.append(node);}
   requestAnimationFrame(()=>{const scroller=document.querySelector('.calendar-scroll');scroller.scrollLeft=scroller.scrollWidth-scroller.clientWidth;});
-  $('calendar-subtitle').textContent=`${dateText(start)} – ${dateText(end)} · ${recorded} recorded days · ${data.timezone}. Blank means no retained record.`;
+  $('calendar-subtitle').textContent=`${dateText(start)} – ${dateText(end)} · ${recorded} recorded days · ${data.timezone}`;
 }
 function render() {
   const totals=selectedTotals();const rows=dailyRows();const dates=[...rows.keys()].sort();
@@ -312,39 +371,46 @@ function render() {
   $('new-context').textContent=short.format(totals.fresh_input+totals.cache_write);$('reused-context').textContent=short.format(totals.cache_read);$('generated-output').textContent=short.format(totals.output);
   const undated=totals.total-[...rows.values()].reduce((sum,value)=>sum+value.total,0);
   const hasSupplement=selectedProviders().includes('codex')&&(data.supplemental_daily||[]).length>0;
-  $('undated-note').hidden=!undated&&!hasSupplement;
-  $('undated-note').textContent=[undated?`${short.format(undated)} recorded tokens have no reliable day. They count above, but stay out of the charts.`:'',hasSupplement?'Some recorded tokens have no category breakdown.':''].filter(Boolean).join(' ');
+  const events=selectedProviders().reduce((sum,name)=>sum+data.providers[name].undated_events,0);
+  $('undated-note').hidden=!events&&!undated;
+  $('undated-note').textContent=number.format(events)+' undated events · '+number.format(undated)+' tokens included in the total and excluded from charts.';
+  $('report-note').hidden=!hasSupplement;
+  $('supplement-dates').hidden=!hasSupplement;
+  $('supplement-dates').textContent=hasSupplement?'Codex daily reports without a category breakdown: '+data.supplemental_daily.map(row=>dateText(row.date)+' ('+number.format(row.total)+')').join(', ')+'.':'';
   $('day-basis').textContent=dayBasisText();
-  $('chart-subtitle').textContent=data.supplemental_daily?.length?'Some history may be missing; blank days do not mean no use.':'Local records only. Some sessions may be missing; blank days do not mean no use.';
-  document.querySelector('.method-copy > p').textContent=data.supplemental_daily?.length?'Usage includes saved Codex and Antigravity counters and additional reported daily Codex totals. Local events are counted once across repeated reads, copied histories and account switches. Reasoning is already included in output.':'Usage comes from counters saved on my Mac by Codex and Antigravity. Each event is counted once across repeated reads, copied histories and account switches. Reasoning is already included in output.';
+  $('chart-zone').textContent=data.timezone;
+  $('chart-subtitle').textContent=events||undated?short.format(undated)+' undated tokens excluded.':'Only dated records appear here.';
   $('provider-status').replaceChildren();
   for(const name of selectedProviders()) {
     const source=data.providers[name];const p=document.createElement('p');
-    p.textContent=`${source.label}: latest attempt ${timeText(source.latest_cutoff)} · ${source.execution_status==='unobserved'?'not yet observed':source.execution_status==='unknown'?'read diagnostics unavailable':source.execution_status==='partial'?'some sources unreadable':'read finished'} · ${source.coverage_status} coverage${source.source_errors?` · ${source.source_errors} source errors`:''}. Successful read: ${timeText(successfulCutoff(source))}.`;
+    p.textContent=`${source.label}: latest attempt ${preciseRead(source.latest_cutoff)} · ${source.execution_status==='unobserved'?'not yet observed':source.execution_status==='unknown'?'read diagnostics unavailable':source.execution_status==='partial'?'some sources unreadable':'read finished'} · ${source.coverage_status} coverage${source.source_errors?` · ${errorCount(source)}`:''}. Successful read: ${preciseRead(successfulCutoff(source))}.`;
     const history=data.history_audit?.[name];
     if(history?.retained_events_not_in_latest) p.textContent+=` ${number.format(history.retained_events_not_in_latest)} earlier dated events (${short.format(history.retained_tokens_not_in_latest)} tokens) are absent from the latest source read and preserved in the total from the ledger.`;
     $('provider-status').append(p);
   }
   if(data.quality.conflicted_events) {const p=document.createElement('p');p.textContent=`${number.format(data.quality.conflicted_events)} conflicting event identities are held out of the counter for review.`;$('provider-status').append(p);}
-  $('export-date').textContent=`Saved view generated ${timeText(data.generated_at)}. Day boundaries: ${data.timezone}.`;
+  $('export-date').textContent=`Report generated ${timeText(data.generated_at)}.`;
   renderBars(rows);renderCalendar(rows);
 }
 async function load() {
-  $('reload').disabled=true;
+  $('reload').disabled=true;$('retry').disabled=true;
   const previous=data;
   try {
     const response=await fetch('data.json',{cache:'no-store'});if(!response.ok)throw Error('Missing export');
-    const next=validPayload(await response.json());data=next;render();$('content').hidden=false;$('load-state').hidden=true;
+    const next=validPayload(await response.json());data=next;render();$('content').hidden=false;$('load-state').hidden=true;$('retry').hidden=true;
   } catch(error) {
     data=previous;
     $('load-state').hidden=false;$('load-state').className='load-state error';
-    $('load-state').textContent=data?'Could not reload the saved data. The previous view is still shown. Try again in a moment.':'No saved usage data yet. Run the local refresh command, then reload this page.';
-  } finally {$('reload').disabled=false;}
+    $('load-state').textContent=data?'Could not reload the saved data. The previous view is still shown. Try again in a moment.':'Saved usage unavailable. Please try again.';
+    $('retry').hidden=!!data;
+  } finally {$('reload').disabled=false;$('retry').disabled=false;}
 }
+document.querySelector?.('.quiet-link')?.addEventListener('click',()=>{$('method').open=true;});
 document.querySelectorAll('[data-platform]').forEach(button=>button.addEventListener('click',()=>{
   platform=button.dataset.platform;document.querySelectorAll('[data-platform]').forEach(node=>node.setAttribute('aria-pressed',String(node===button)));if(data)render();
 }));
 $('range').addEventListener('change',()=>{if(data)renderBars(dailyRows());});$('reload').addEventListener('click',load);
+$('retry').addEventListener('click',load);
 for(const [id,step] of [['previous-day',-1],['next-day',1]])$(id).addEventListener('click',()=>{
   const index=plotted.indexOf(chosenDate)+step;
   if(data&&index>=0&&index<plotted.length)showDay(plotted[index],dailyRows());

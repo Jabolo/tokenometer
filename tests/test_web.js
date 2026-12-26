@@ -16,12 +16,13 @@ test('asset URLs change with their contents so cached old code cannot outlive ne
 });
 function runtime(payload=saved,fetcher=()=>new Promise(()=>{}),zone){
   const nodes=new Map();
+  let tickFreshness;
   const node=id=>{if(!nodes.has(id))nodes.set(id,{disabled:false,attributes:{},addEventListener(){},setAttribute(name,value){this.attributes[name]=String(value);}});return nodes.get(id);};
   const browserIntl=zone?{NumberFormat:Intl.NumberFormat,DateTimeFormat:function(locale,options){return new Intl.DateTimeFormat(locale,{timeZone:zone,...options});}}:Intl;
-  const context=vm.createContext({Intl:browserIntl,Date,Map,Set,console,fixture:structuredClone(payload),setInterval:()=>0,requestAnimationFrame:fn=>fn(),document:{getElementById:node,querySelectorAll:()=>[],addEventListener(){}},fetch:fetcher});
+  const context=vm.createContext({Intl:browserIntl,Date,Map,Set,console,fixture:structuredClone(payload),setInterval:(fn,ms)=>{if(ms===60000)tickFreshness=fn;return 0;},requestAnimationFrame:fn=>fn(),document:{getElementById:node,querySelectorAll:()=>[],addEventListener(){}},fetch:fetcher});
   vm.runInContext(fs.readFileSync(path.join(root,'web/app.js'),'utf8'),context);
   vm.runInContext('data=fixture',context);
-  return {context,run:code=>vm.runInContext(code,context),node};
+  return {context,run:code=>vm.runInContext(code,context),node,tickFreshness:()=>tickFreshness()};
 }
 test('saved export passes browser validation before it can replace the current view',()=>{
   assert.equal(runtime().run('validPayload(data)===data'),true);
@@ -396,4 +397,160 @@ test('a later report never implies a new successful read or full historical cove
   assert.match(app.node('collected-label').textContent,/no successful read/);
   assert.doesNotMatch(app.node('total-components').textContent,/daily reports/);
   assert.doesNotMatch(app.node('coverage-label').textContent,/complete history|all accounts covered/i);
+});
+
+test('a freshness tick preserves provider-specific reads, partial status and the current filter',()=>{
+  const payload=structuredClone(saved);
+  payload.timezone='UTC';
+  payload.generated_at='2025-01-03T13:00:00Z';
+  Object.assign(payload.providers.codex,{execution_status:'complete',latest_cutoff:'2025-01-03T12:00:00Z',last_successful_cutoff:'2025-01-03T12:00:00Z'});
+  Object.assign(payload.providers.antigravity,{execution_status:'partial',latest_cutoff:'2025-01-03T11:00:00Z',last_successful_cutoff:'2024-12-10T09:00:00Z'});
+  const app=runtime(payload);
+  for(const name of ['all','codex','antigravity']){
+    app.run("platform='"+name+"';renderFreshness()");
+    const line=app.node('collected-label'),expected=line.textContent;
+    if(name!=='codex')assert.match(expected,/Antigravity.*partial read .*3 Jan 2025.*last successful read through .*10 Dec 2024/);
+    if(name!=='antigravity')assert.match(expected,/Codex.*last successful read through .*3 Jan 2025/);
+    if(name==='codex')assert.doesNotMatch(expected,/Antigravity/);
+    line.textContent='placeholder';
+    app.tickFreshness();
+    assert.equal(line.textContent,expected);
+    assert.equal(line.title,expected);
+  }
+});
+function boundaryPayload(){
+  const totals=n=>({fresh_input:n,cache_read:0,cache_write:0,output:0,total:n});
+  const provider=(label,cutoff)=>({label,latest_cutoff:cutoff,last_successful_cutoff:cutoff,
+    latest_capture_completed_at:cutoff,events:1,undated_events:0,source_errors:0,
+    execution_status:'complete',coverage_status:'qualified',totals:totals(1)});
+  return {schema_version:1,generated_at:'2026-03-30T12:00:00Z',timezone:'Europe/Warsaw',events:2,
+    providers:{codex:provider('Codex','2026-03-28T23:00:00Z'),antigravity:provider('Antigravity','2026-03-29T22:00:00Z')},
+    daily:[{platform:'codex',date:'2026-03-29',events:1,...totals(1)},{platform:'antigravity',date:'2026-03-30',events:1,...totals(1)}],
+    quality:{coverage_status:'qualified',source_errors:0,conflicted_events:0,undated_events:0,undated_totals:totals(0),dated_totals:totals(2)},
+    totals:totals(2)};
+}
+test('each provider has its own local cutoff day at midnight across DST, independent of row order',()=>{
+  for(const reverse of [false,true]){
+    const payload=boundaryPayload();
+    if(reverse)payload.daily.reverse();
+    const app=runtime(payload);
+    assert.equal(app.run('validPayload(data)===data'),true);
+    for(const name of ['codex','antigravity']){
+      const original=payload.providers[name].latest_cutoff;
+      const earlier=new Date(Date.parse(original)-1).toISOString();
+      app.run("data.providers."+name+".latest_cutoff='"+earlier+"'");
+      assert.throws(()=>app.run('validPayload(data)'),/Invalid aggregate data/);
+      app.run("data.providers."+name+".latest_cutoff='"+original+"'");
+      assert.equal(app.run('validPayload(data)===data'),true);
+    }
+    app.run("data.timezone='UTC'");
+    assert.throws(()=>app.run('validPayload(data)'),/Invalid aggregate data/);
+  }
+});
+
+function visitorReads(codex={},antigravity={}){
+  const payload=boundaryPayload();
+  payload.timezone='UTC';
+  payload.generated_at='2026-12-26T13:00:00Z';
+  payload.quality.coverage_status='partial';
+  const recent='2026-12-26T12:53:11Z';
+  for(const [name,changes] of Object.entries({codex,antigravity})){
+    const source=payload.providers[name];
+    Object.assign(source,{latest_cutoff:recent,last_successful_cutoff:recent,
+      latest_capture_completed_at:payload.generated_at,coverage_status:'partial'},changes);
+    payload.quality.source_errors+=source.source_errors;
+  }
+  const app=runtime(payload,undefined,'UTC');
+  app.run("Date=class extends Date {static now(){return Date.parse('2026-12-27T00:00:00Z')} constructor(...args){super(...(args.length?args:[Date.now()]))}}");
+  assert.equal(app.run('validPayload(data)===data'),true);
+  return platform=>{
+    app.context.selection=platform;
+    app.run('platform=selection;renderFreshness()');
+    const summary=app.node('read-summary'),detail=app.node('collected-label'),local=app.node('local-read-time');
+    assert.equal(detail.title,detail.textContent);
+    return {text:summary.textContent,warning:summary.attributes['data-warning'],lines:detail.textContent.split('\n'),
+      hidden:local.hidden,clock:local.textContent};
+  };
+}
+
+test('visitor summary keeps the older partial success beside the recent success in either provider order',()=>{
+  const older={execution_status:'partial',source_errors:1,last_successful_cutoff:'2026-11-19T09:06:19Z'};
+  for(const first of [true,false]){
+    const select=first?visitorReads(older,{}):visitorReads({},older);
+    const all=select('all');
+    assert.equal(all.warning,'true');
+    assert.match(all.text,first?/Codex partial read, 1 source error/:/Antigravity partial read, 1 source error/);
+    assert.match(all.text,first?/Codex 19 Nov 2026.*09:06.*Antigravity 26 Dec 2026.*12:53/:/Codex 26 Dec 2026.*12:53.*Antigravity 19 Nov 2026.*09:06/);
+    assert.match(all.lines[first?0:1],/partial read .*26 Dec 2026.*12:53:11.*1 source error.*last successful read through .*19 Nov 2026.*09:06:19.*partial history/);
+    assert.equal(all.hidden,false);
+    assert.match(all.clock,/19 Nov 2026.*09:06:19/);
+    const fresh=select(first?'antigravity':'codex');
+    assert.equal(fresh.warning,'false');
+    assert.match(fresh.text,/^Read · 26 Dec 2026.*12:53/);
+    assert.doesNotMatch(fresh.lines.join(' '),/19 Nov|partial read|source error/);
+    const partial=select(first?'codex':'antigravity');
+    assert.match(partial.text,/Last successful read · 19 Nov 2026.*09:06/);
+    assert.doesNotMatch(partial.text,/26 Dec/);
+    assert.deepEqual(select('all'),all);
+  }
+});
+
+test('missing success never inherits a fresh attempt or the other provider clock',()=>{
+  for(const [execution_status,source_errors,issue] of [
+    ['complete',2,/2 source errors/],['partial',0,/partial read/],['unknown',0,/diagnostics unavailable/]
+  ]){
+    const select=visitorReads({execution_status,source_errors,last_successful_cutoff:null});
+    const mixed=select('all');
+    assert.match(mixed.text,/Codex no successful read · Antigravity 26 Dec 2026/);
+    assert.match(mixed.lines[0],issue);
+    assert.match(mixed.lines[0],/no successful read recorded/);
+    for(const state of [mixed,select('codex')]){
+      assert.equal(state.warning,'true');
+      assert.match(state.text,issue);
+      assert.equal(state.hidden,true);
+      assert.equal(state.clock,'');
+    }
+    assert.match(select('codex').text,/No successful read$/);
+    assert.equal(select('antigravity').hidden,false);
+  }
+});
+
+test('distinct microseconds survive in both visitor fields while equal instants share a summary',()=>{
+  const at=digits=>{
+    const stamp='2026-12-26T12:53:11.'+digits+'Z';
+    return {latest_cutoff:stamp,last_successful_cutoff:stamp};
+  };
+  const mixed=visitorReads(at('123401'),at('123400'))('all');
+  assert.match(mixed.text,/Codex .*12:53:11\.123401 UTC.*Antigravity .*12:53:11\.1234 UTC/);
+  assert.match(mixed.lines[0],/12:53:11\.123401 UTC/);
+  assert.match(mixed.lines[1],/12:53:11\.1234 UTC/);
+  const equal=visitorReads(at('1234'),at('123400'))('all');
+  assert.match(equal.text,/^Read · 26 Dec 2026/);
+  assert.equal(equal.warning,'false');
+  assert.equal(equal.lines.length,2);
+});
+
+test('a future success warns without hiding the valid provider or leaving a stale local time',()=>{
+  const future='2026-12-27T00:01:00Z';
+  const select=visitorReads({},{latest_cutoff:future,last_successful_cutoff:future});
+  assert.equal(select('codex').hidden,false);
+  const mixed=select('all');
+  assert.match(mixed.text,/Codex 26 Dec 2026.*12:53.*Antigravity read time in the future/);
+  assert.match(mixed.lines[1],/Source read time is in the future/);
+  assert.doesNotMatch(mixed.lines[1],/last successful read through/);
+  assert.equal(mixed.warning,'true');
+  assert.equal(mixed.hidden,true);
+  assert.equal(mixed.clock,'');
+  assert.match(select('antigravity').text,/read time in the future/);
+  assert.equal(select('codex').warning,'false');
+});
+
+test('a newer attempt warns even when the last successful read was less than 48 hours ago',()=>{
+  const select=visitorReads({last_successful_cutoff:'2026-12-26T12:53:10.999999Z'});
+  const both=select('all');
+  assert.match(both.text,/Codex newer attempt.*Codex .*12:53:10\.999999 UTC.*Antigravity .*12:53:11 UTC/);
+  assert.equal(both.warning,'true');
+  assert.match(both.lines[0],/newer attempt .*12:53:11 UTC.*last successful read through .*12:53:10\.999999 UTC/);
+  assert.equal(select('codex').warning,'true');
+  assert.equal(select('antigravity').warning,'false');
 });
