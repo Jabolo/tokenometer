@@ -554,3 +554,43 @@ test('a newer attempt warns even when the last successful read was less than 48 
   assert.equal(select('codex').warning,'true');
   assert.equal(select('antigravity').warning,'false');
 });
+
+for(const execution_status of ['unknown','complete']){
+  for(const hasSuccess of [true,false]){
+    test(`attempt detail with ${execution_status} diagnostics and ${hasSuccess?'an earlier':'no'} success`,()=>{
+      const mixed=visitorReads({execution_status,source_errors:1,
+        latest_cutoff:'2026-12-26T12:53:11.123402Z',
+        last_successful_cutoff:hasSuccess?'2026-12-26T12:53:11.123401Z':null})('all');
+      const line=mixed.lines[0];
+      assert.doesNotMatch(mixed.text,/12:53:11\.123402/);
+      assert.doesNotMatch(line,/last successful read through [^·]*12:53:11\.123402/);
+      if(hasSuccess){
+        assert.match(mixed.text,/12:53:11\.123401 UTC/);
+        assert.match(line,/last successful read through [^·]*12:53:11\.123401 UTC/);
+      }else{
+        assert.match(mixed.text,/no successful read/);
+        assert.match(line,/no successful read recorded/);
+        assert.equal(mixed.hidden,true);
+      }
+      assert.match(line,/attempt [^·]*26 Dec 2026[^·]*12:53:11\.123402 UTC/);
+    });
+  }
+}
+
+test('a completed attempt alone does not establish a successful source read',()=>{
+  const missing={execution_status:'complete',source_errors:0,last_successful_cutoff:null};
+  for(const name of ['codex','antigravity']){
+    const select=name==='codex'?visitorReads(missing):visitorReads({},missing);
+    for(const choice of ['all',name]){
+      const view=select(choice);
+      assert.equal(view.warning,'true');
+      assert.match(view.text,/no successful read/i);
+      assert.equal(view.hidden,true);
+      assert.equal(view.clock,'');
+      const detail=view.lines.find(line=>line.toLowerCase().startsWith(name));
+      assert.match(detail,/latest attempt 26 Dec 2026/);
+      assert.match(detail,/no successful read recorded/);
+      assert.doesNotMatch(detail,/last successful read through/);
+    }
+  }
+});

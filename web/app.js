@@ -125,7 +125,7 @@ function selectedTotals() {
 }
 function chosenCutoff() {return selectedProviders().map(name=>data.providers[name].latest_cutoff).filter(Boolean).sort().at(-1);}
 function successfulCutoff(source) {
-  return source.last_successful_cutoff || (source.execution_status==='complete'&&source.source_errors===0?source.latest_cutoff:null);
+  return source.last_successful_cutoff;
 }
 function relativeReadTime(cutoff,now=new Date(),zone=data.timezone) {
   if(!cutoff)return 'No successful source read yet';
@@ -175,7 +175,11 @@ function sourceReadLine(source) {
     fields.push(source.latest_cutoff?`partial read ${preciseRead(source.latest_cutoff)}`:'partial read');
   } else if(source.execution_status==='unobserved')fields.push('no observation');
   else if(source.execution_status!=='complete')fields.push('read diagnostics unavailable');
-  else if(cutoff&&compareReads(source.latest_cutoff,cutoff)>0)fields.push(`newer attempt ${preciseRead(source.latest_cutoff)}`);
+  const attempt=source.latest_cutoff;
+  if(attempt&&['unknown','complete'].includes(source.execution_status)) {
+    if(!cutoff)fields.push(`latest attempt ${preciseRead(attempt)}`);
+    else if(compareReads(attempt,cutoff)>0)fields.push(`newer attempt ${preciseRead(attempt)}`);
+  }
   if(source.source_errors)fields.push(errorCount(source));
   if(cutoff&&Date.parse(cutoff)>Date.now())fields.push('Source read time is in the future');
   else if(cutoff)fields.push(`last successful read through ${preciseRead(cutoff)}`);

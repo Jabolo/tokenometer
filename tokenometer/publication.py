@@ -20,11 +20,7 @@ class PublicationError(ValueError):
 
 
 def recovery_needed(runs: list[dict], *, sha: str, current_run: int) -> bool:
-    """Count attempts of this workflow/revision, excluding this scheduled gate.
-
-    No-op scheduled gates also appear in run history, so only runs whose check
-    job actually started count as attempts (the workflow supplies that list).
-    """
+    """Evaluate prefiltered attempts only. Raw API runs require scheduled_recovery."""
     previous = [run for run in runs if run["id"] != current_run
                 and run["head_sha"] == sha and run["event"] != "pull_request"]
     if any(run["status"] != "completed" for run in previous):
@@ -32,6 +28,136 @@ def recovery_needed(runs: list[dict], *, sha: str, current_run: int) -> bool:
     if any(run["conclusion"] == "success" for run in previous):
         return False
     return sum(run.get("run_attempt", 1) for run in previous) < MAX_ATTEMPTS
+
+
+def _page(result: dict, key: str) -> list[dict]:
+    """Only a complete, single-page snapshot can authorize a retry."""
+    rows, count = result[key], result["total_count"]
+    if (type(count) is not int or not isinstance(rows, list) or not len(rows) == count <= 100
+            or any(type(row["id"]) is not int or row["id"] < 1 for row in rows)
+            or len({row["id"] for row in rows}) != count):
+        raise PublicationError("incomplete_action_history")
+    return rows
+
+
+def _deployment(jobs: dict, event: str) -> str:
+    """Distinguish a known failure or skip from a possibly completed upload."""
+    recovery = jobs["recovery"]["conclusion"]
+    check = jobs["check"]["conclusion"]
+    deploy = jobs["deploy"]
+    failed = {"failure", "cancelled", "timed_out"}
+    # Both jobs use needs. A failed prerequisite prevents every downstream
+    # job from running. Only a successful scheduled gate can choose a no-op.
+    if recovery != "success":
+        if recovery in failed and check == deploy["conclusion"] == "skipped":
+            return "retry"
+        return "unknown"
+    if check == "skipped":
+        return "noop" if event == "schedule" and deploy["conclusion"] == "skipped" else "unknown"
+    if check in failed:
+        return "retry" if deploy["conclusion"] == "skipped" else "unknown"
+    if check != "success" or deploy["conclusion"] == "skipped":
+        return "unknown"
+
+    # A superseded head can have a green deploy job with both steps skipped.
+    names = ("Skip superseded revisions before uploading",
+             "Publish static assets to Cloudflare Pages",
+             "Verify production content and privacy boundary")
+    steps = [s for s in deploy["steps"] if s["name"] in names]
+    numbers = [s["number"] for s in deploy["steps"]]
+    if (tuple(s["name"] for s in steps) != names
+            or any(s["status"] != "completed" for s in steps)
+            or any(type(n) is not int or n < 1 for n in numbers)
+            or len(set(numbers)) != len(numbers)
+            or not steps[0]["number"] < steps[1]["number"] < steps[2]["number"]):
+        return "unknown"
+    guard, upload, verify = (s["conclusion"] for s in steps)
+    # A setup or revision check failure can skip both release steps.
+    # An attempted upload or green job always requires a successful guard.
+    if guard != "success" and not (deploy["conclusion"] in failed
+                                   and guard in failed | {"skipped"}
+                                   and upload == verify == "skipped"):
+        return "unknown"
+    if upload == verify == "success":
+        return "verified"
+    if upload == verify == "skipped":
+        return "retry"
+    if deploy["conclusion"] == "failure" and (upload, verify) in {
+            ("failure", "skipped"), ("success", "failure")}:
+        return "retry"
+    return "unknown"
+
+
+def _retry_allowed(runs: list[dict], *, sha: str, current_run: int, read_jobs) -> bool:
+    """Count real main attempts, including reruns hidden by a later no-op."""
+    previous = [r for r in runs if r["id"] != current_run and r["event"] != "pull_request"]
+    if any(r["event"] not in {"push", "workflow_dispatch", "schedule"}
+           or not re.fullmatch(r"[a-f0-9]{40}", r["head_sha"])
+           or not isinstance(r["head_branch"], str) or not r["head_branch"] for r in previous):
+        return False
+    main = [r for r in previous if r["head_sha"] == sha and r["head_branch"] == "main"]
+    terminal = {"success", "failure", "cancelled", "timed_out"}
+    if any(r["status"] != "completed" or r["conclusion"] not in terminal
+           or not 1 <= r["run_attempt"] <= 100 for r in main):
+        return False
+    if sum(r["run_attempt"] for r in main if r["event"] != "schedule") >= MAX_ATTEMPTS:
+        return False
+
+    # Inspect likely proof first, independent of API order and wall clocks.
+    # A green push can still have skipped the upload. Only job evidence
+    # can distinguish it from a verified deployment.
+    def priority(run):
+        return run["conclusion"] != "success" or run["event"] == "schedule"
+
+    attempts = 0
+    seen_jobs = set()
+    for run in sorted(main, key=priority):
+        count = run["run_attempt"]
+        groups = {i: {} for i in range(1, count + 1)}
+        for job in _page(read_jobs(run["id"]), "jobs"):
+            number, name = job["run_attempt"], job["name"]
+            if (type(number) is not int or number not in groups or name in groups[number]
+                    or type(job["run_id"]) is not int or job["run_id"] != run["id"]
+                    or job["id"] in seen_jobs or job.get("head_branch", "main") != "main"
+                    or job["head_sha"] != sha or job["status"] != "completed"
+                    or name not in {"recovery", "check", "deploy"} or job["conclusion"] not in terminal | {"skipped"}
+                    or not isinstance(job["steps"], list)
+                    or any(step["status"] != "completed" or step["conclusion"] not in terminal | {"skipped"}
+                           for step in job["steps"])
+                    or (job["conclusion"] == "skipped" and job["steps"])):
+                return False
+            seen_jobs.add(job["id"])
+            groups[number][name] = job
+        for number, jobs in groups.items():
+            # A partial rerun may omit only a successful prefix of the chain.
+            # Rerunning recovery invalidates any earlier check result.
+            if number > 1 and "recovery" not in jobs:
+                prior = groups[number - 1]
+                if prior["recovery"]["conclusion"] != "success":
+                    return False
+                jobs["recovery"] = prior["recovery"]
+                prior_check = prior["check"]["conclusion"]
+                if "check" not in jobs:
+                    if prior_check != "success":
+                        return False
+                    jobs["check"] = prior["check"]
+                elif (jobs["check"]["conclusion"] == "skipped") != (prior_check == "skipped"):
+                    # Reusing the same schedule gate cannot change its decision.
+                    return False
+            if jobs.keys() != {"recovery", "check", "deploy"}:
+                return False
+            if number == count:
+                green = all(j["conclusion"] in {"success", "skipped"} for j in jobs.values())
+                if green != (run["conclusion"] == "success"):
+                    return False
+            outcome = _deployment(jobs, run["event"])
+            if outcome in {"verified", "unknown"}:
+                return False
+            if outcome == "retry":
+                attempts += 1
+                if attempts >= MAX_ATTEMPTS:
+                    return False
+    return True
 
 
 def _json_api(path: str) -> dict:
@@ -59,23 +185,39 @@ def scheduled_recovery() -> bool:
     repo, sha = workflow_context()
     if not current_main():
         return False
-    current = int(os.environ["GITHUB_RUN_ID"])
-    # Ignore schedule-only no-ops by selecting only runs with an actual check
-    # job. Page size is bounded; stop rather than guess with truncated history.
-    result = _json_api(f"repos/{repo}/actions/workflows/check.yml/runs?head_sha={sha}&per_page=100")
-    if result["total_count"] > 100:
+    if os.environ.get("GITHUB_RUN_ATTEMPT", "1") != "1":
         return False
-    attempts = []
-    for run in result["workflow_runs"]:
-        if run["id"] == current:
-            continue
-        if run["event"] == "schedule":
-            jobs = _json_api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")
-            if not any(job["name"] == "check" and job["conclusion"] != "skipped"
-                       for job in jobs["jobs"]):
-                continue
-        attempts.append(run)
-    return recovery_needed(attempts, sha=sha, current_run=current)
+    current = int(os.environ["GITHUB_RUN_ID"])
+    path = f"repos/{repo}/actions/workflows/check.yml/runs?head_sha={sha}&branch=main&per_page=100"
+
+    def read_jobs(run_id: int) -> dict:
+        return _json_api(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100")
+
+    def read_history():
+        runs = _page(_json_api(path), "workflow_runs")
+        if any(type(r["run_attempt"]) is not int for r in runs):
+            raise PublicationError("invalid_run_attempt")
+        # The URL scopes the workflow. Reject inconsistent response identities.
+        if any("workflow_id" in r for r in runs):
+            if (any(type(r["workflow_id"]) is not int or r["workflow_id"] < 1 for r in runs)
+                    or len({r["workflow_id"] for r in runs}) != 1):
+                raise PublicationError("invalid_workflow_identity")
+        # Compare complete snapshots independent of API row order.
+        return sorted(runs, key=lambda run: run["id"])
+
+    try:
+        runs = read_history()
+        gate = next((r for r in runs if r["id"] == current), None)
+        if (not gate or gate["event"] != "schedule" or gate["head_branch"] != "main"
+                or gate["head_sha"] != sha or gate["status"] != "in_progress"
+                or gate["conclusion"] is not None or gate["run_attempt"] != 1):
+            return False
+        if not _retry_allowed(runs, sha=sha, current_run=current, read_jobs=read_jobs):
+            return False
+        # A new attempt or main change while reading jobs invalidates the decision.
+        return runs == read_history() and current_main()
+    except (KeyError, TypeError, PublicationError):
+        return False
 
 
 def _public_get(path: str) -> tuple[int, object, bytes]:
