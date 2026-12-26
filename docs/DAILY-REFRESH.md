@@ -352,3 +352,11 @@ the reader reports a partial result and keeps the ordinary evidence separate.
 Check the generation diagnostics before attributing any change in coverage.
 This guard applies to newly supported large generations. The general historical
 identity risk described above still applies to ordinary records.
+
+A repeated retry in the same database may support a dated step when the
+generation omits its timestamp. The reader requires one dated main step,
+both message and response identifiers, a single generation chat with a main
+entry and consecutive retries, and identical raw counters and model evidence.
+It keeps the missing timestamps and retry positions in the receipt. Only the
+original step supplies the event time. An invalid timestamp, a copy in another
+database or a change to any counter fails this check.

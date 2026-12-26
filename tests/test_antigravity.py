@@ -930,6 +930,72 @@ class AntigravityCollectorTests(unittest.TestCase):
             self.assertEqual(new.stats["warning_counts"], {"LARGE_GENERATION_IDENTITY_MISSING": 1})
             self.assertEqual(new.stats["errors"], 1)
 
+    def test_large_undated_retry_preserves_one_dated_step_and_all_raw_receipts(self):
+        from tokenometer.collectors import antigravity as ag
+
+        usage = _usage(cache_write=None)
+        step = _step_metadata(usage)
+        info = _field_bytes(9, _field_varint(7, 42))  # No time field.
+        chat = _field_bytes(4, usage) + info + _field_bytes(17, _retry(usage))
+        data = _field_bytes(2, b"x" * 256) + _field_bytes(1, chat)
+        with tempfile.TemporaryDirectory() as temporary, patch.object(ag, "_PROTO_LIMIT", 256):
+            root = Path(temporary)
+            _make_trajectory(root, "session", steps=[(13, step)], generations=[(7, data)]).close()
+            with patch.object(ag, "_GENERATION_LIMIT", 256):
+                old = collect([root], self.cutoff)
+            new = collect([root], self.cutoff)
+            original, = old.events
+            event, = new.events
+            validate_receipt(event)
+            self.assertEqual(old.stats["errors"], 1)
+            self.assertEqual(new.stats["errors"], 0)
+            for attr in ("key", "timestamp", "model", "session_key", "session_aliases",
+                         "fresh_input", "cache_read", "cache_write", "output", "reasoning"):
+                self.assertEqual(getattr(event, attr), getattr(original, attr))
+            self.assertIsNotNone(event.timestamp)
+            receipt = event.counter_receipt
+            self.assertEqual(receipt["timestamp_basis"], "merged_source_metadata")
+            self.assertEqual(receipt["source_timestamps"], [None, None, event.timestamp])
+            self.assertEqual([x["retry"] for x in receipt["source_refs"]], [0, 1, 0])
+            self.assertTrue(all(x["cache_creation"] is None for x in receipt["observations"]))
+
+    def test_large_undated_retries_need_local_dated_evidence_and_unambiguous_ids(self):
+        from tokenometer.collectors import antigravity as ag
+
+        for case in ("time", "invalid", "wire", "counter", "retry", "missing-id",
+                     "other-db", "undated-step", "extra-step", "other-chat", "different-row"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                usage = _usage(cache_write=None, message_id="" if case == "missing-id" else "message-1")
+                step = _step_metadata(usage, seconds=None if case == "undated-step" else 1_750_000_000)
+                retry = _retry(_usage(cache_write=0) if case == "counter" else usage)
+                if case == "retry":
+                    retry += _retry(usage)
+                chat = _field_bytes(4, usage)
+                if case in ("time", "invalid", "wire"):
+                    stamp = (_field_varint(4, 9) if case == "wire"
+                             else _field_bytes(4, _timestamp(0 if case == "invalid" else 1_750_000_100)))
+                    chat += _field_bytes(9, stamp)
+                prefix = _field_bytes(2, b"x" * 256)
+                part = _field_bytes(17, retry)
+                if case == "other-chat":
+                    data = prefix + _field_bytes(1, chat) + _field_bytes(1, part)
+                else:
+                    data = prefix + _field_bytes(1, chat + part)
+                roots = [Path(temporary) / "base"]
+                steps = [(13, step)] + ([(14, step)] if case == "extra-step" else [])
+                generations = [(7, data)] + ([(8, data)] if case == "different-row" else [])
+                if case == "other-db":
+                    roots.append(Path(temporary) / "copy")
+                    _make_trajectory(roots[1], "session", generations=generations).close()
+                    generations = []
+                _make_trajectory(roots[0], "session", steps=steps, generations=generations).close()
+                with patch.object(ag, "_PROTO_LIMIT", 256):
+                    with patch.object(ag, "_GENERATION_LIMIT", 256):
+                        old = collect(roots, self.cutoff)
+                    new = collect(roots, self.cutoff)
+                self.assertEqual(new.events, old.events)
+                self.assertEqual(new.stats["quarantined_generation_groups"], 1)
+
     def test_large_generation_preserves_limits_and_rejects_malformed_tail(self):
         from tokenometer.collectors import antigravity as ag
 

@@ -196,6 +196,7 @@ class _Observation:
     model_enum_id: int | None
     provider_enum_id: int | None
     recovered_generation_bytes: int = 0
+    undated_retry_chat: int | None = None
 
     def vector(self) -> tuple[int, int, int, int]:
         return tuple(self.counters[name] for name in _COUNTER_NAMES)  # type: ignore[return-value]
@@ -649,12 +650,15 @@ def _parse_generation_blob(
     result: list[_Observation] = []
     for chat_index, chat_blob in enumerate(chat_blobs):
         chat = _decode_fields(bytes(chat_blob), generation="chat")
+        first_record = len(result)
         generation_time = None
+        has_time_field = False
         generation_infos = _values(chat, 9, 2)
         if any(item.number == 9 and item.wire != 2 for item in chat):
             raise _ProtoError("generation timestamp field has wrong wire type")
         for info in generation_infos:
             info_fields = _decode_fields(bytes(info))
+            has_time_field |= any(item.number == 4 for item in info_fields)
             generation_time = _timestamp(info_fields, 4) or generation_time
         if generation_infos and generation_time is None:
             scan.stats["timestamp_parse_errors"] += 1
@@ -697,9 +701,12 @@ def _parse_generation_blob(
                 scan=scan,
             )
         )
-    if len(blob) > _PROTO_LIMIT:
-        for record in result:
-            record.recovered_generation_bytes = len(blob)
+        if len(blob) > _PROTO_LIMIT:
+            for record in result[first_record:]:
+                record.recovered_generation_bytes = len(blob)
+                # A missing optional timestamp differs from an invalid one.
+                if not has_time_field:
+                    record.undated_retry_chat = chat_index
     return result
 
 
@@ -1262,6 +1269,37 @@ def _recovery_facts(record: _Observation) -> tuple:
     )
 
 
+def _corroborating_retries(
+    prior: Sequence[_Observation], recovered: Sequence[_Observation]
+) -> bool:
+    """Preserve repeated raw evidence without introducing a time or identity."""
+    if len(prior) != 1 or len(recovered) < 2:
+        return False
+    step = prior[0]
+    if (step.source != "steps" or step.retry_index or step.timestamp is None
+            or not {"response", "message"} <= step.identity_kinds):
+        return False
+    main = recovered[0]
+    if main.undated_retry_chat is None:
+        return False
+    # Require exactly one main and consecutive retries from the same chat.
+    # Row positions are provenance. They cannot establish event identity.
+    if sorted(r.retry_index for r in recovered) != list(range(len(recovered))):
+        return False
+    expected = _recovery_facts(step)
+    for record in recovered:
+        if (record.source != "gen_metadata" or record.database_hash != step.database_hash
+                or record.source_index != main.source_index
+                or record.undated_retry_chat != main.undated_retry_chat
+                or record.timestamp is not None):
+            return False
+        facts = _recovery_facts(record)
+        # Compare all facts except the explicitly checked retry and timestamp.
+        if facts[:2] != expected[:2] or facts[4:] != expected[4:]:
+            return False
+    return True
+
+
 def _supported_components(
     observations: Sequence[_Observation], scan: _Scan
 ) -> Iterable[list[_Observation]]:
@@ -1281,7 +1319,8 @@ def _supported_components(
             code = "LARGE_GENERATION_UNCORROBORATED"
         else:
             expected = _recovery_facts(prior[0])
-            if all(_recovery_facts(record) == expected for record in group):
+            if (all(_recovery_facts(record) == expected for record in group)
+                    or _corroborating_retries(prior, recovered)):
                 yield group
                 continue
             code = "LARGE_GENERATION_EVIDENCE_MISMATCH"
