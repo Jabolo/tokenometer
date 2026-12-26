@@ -2738,14 +2738,14 @@
       "total": 2578818
     },
     {
-      "cache_read": 334826624,
+      "cache_read": 369667200,
       "cache_write": 0,
       "date": "2026-11-28",
-      "events": 1494,
-      "fresh_input": 6312996,
-      "output": 566869,
+      "events": 2105,
+      "fresh_input": 9022138,
+      "output": 833446,
       "platform": "codex",
-      "total": 341706489
+      "total": 379522784
     },
     {
       "cache_read": 27886294,
@@ -2758,14 +2758,14 @@
       "total": 29683317
     },
     {
-      "cache_read": 388857600,
+      "cache_read": 599211392,
       "cache_write": 0,
       "date": "2026-11-29",
-      "events": 1807,
-      "fresh_input": 6030723,
-      "output": 817251,
+      "events": 3001,
+      "fresh_input": 11168128,
+      "output": 1507085,
       "platform": "codex",
-      "total": 395705574
+      "total": 611886605
     },
     {
       "cache_read": 78280260,
@@ -2778,44 +2778,44 @@
       "total": 83366071
     },
     {
-      "cache_read": 1986895744,
+      "cache_read": 2917915392,
       "cache_write": 0,
       "date": "2026-11-30",
-      "events": 9028,
-      "fresh_input": 19971547,
-      "output": 3575420,
+      "events": 15522,
+      "fresh_input": 47445354,
+      "output": 6489936,
       "platform": "codex",
-      "total": 2010442711
+      "total": 2971850682
     },
     {
-      "cache_read": 1194944512,
+      "cache_read": 2338552192,
       "cache_write": 0,
       "date": "2026-12-01",
-      "events": 5550,
-      "fresh_input": 14289817,
-      "output": 2429506,
+      "events": 11625,
+      "fresh_input": 36110505,
+      "output": 5339343,
       "platform": "codex",
-      "total": 1211663835
+      "total": 2380002040
     },
     {
-      "cache_read": 1547436928,
+      "cache_read": 2584152832,
       "cache_write": 0,
       "date": "2026-12-02",
-      "events": 7759,
-      "fresh_input": 16235763,
-      "output": 3248606,
+      "events": 14616,
+      "fresh_input": 42463800,
+      "output": 6065509,
       "platform": "codex",
-      "total": 1566921297
+      "total": 2632682141
     },
     {
-      "cache_read": 78969600,
+      "cache_read": 524206720,
       "cache_write": 0,
       "date": "2026-12-03",
-      "events": 417,
-      "fresh_input": 2572871,
-      "output": 177884,
+      "events": 2705,
+      "fresh_input": 10179343,
+      "output": 989356,
       "platform": "codex",
-      "total": 81720355
+      "total": 535375419
     },
     {
       "cache_read": 820040,
@@ -2828,24 +2828,24 @@
       "total": 1255559
     },
     {
-      "cache_read": 211733504,
+      "cache_read": 784268544,
       "cache_write": 0,
       "date": "2026-12-04",
-      "events": 875,
-      "fresh_input": 6251427,
-      "output": 370667,
+      "events": 3980,
+      "fresh_input": 17570386,
+      "output": 1824520,
       "platform": "codex",
-      "total": 218355598
+      "total": 803663450
     },
     {
-      "cache_read": 1256026624,
+      "cache_read": 1342402048,
       "cache_write": 0,
       "date": "2026-12-05",
-      "events": 4961,
-      "fresh_input": 11454422,
-      "output": 1393072,
+      "events": 5459,
+      "fresh_input": 13908477,
+      "output": 1636290,
       "platform": "codex",
-      "total": 1268874118
+      "total": 1357946815
     },
     {
       "cache_read": 11153568,
@@ -2858,14 +2858,14 @@
       "total": 12714419
     },
     {
-      "cache_read": 1077519104,
+      "cache_read": 1400515072,
       "cache_write": 0,
       "date": "2026-12-06",
-      "events": 4319,
-      "fresh_input": 12230463,
-      "output": 1448422,
+      "events": 6052,
+      "fresh_input": 18263842,
+      "output": 2341486,
       "platform": "codex",
-      "total": 1091197989
+      "total": 1421120400
     },
     {
       "cache_read": 3680568,
@@ -2878,24 +2878,24 @@
       "total": 4245055
     },
     {
-      "cache_read": 968945280,
+      "cache_read": 1919612544,
       "cache_write": 0,
       "date": "2026-12-07",
-      "events": 4031,
-      "fresh_input": 10676733,
-      "output": 1328051,
+      "events": 8295,
+      "fresh_input": 27849019,
+      "output": 3273231,
       "platform": "codex",
-      "total": 980950064
+      "total": 1950734794
     },
     {
-      "cache_read": 86389760,
+      "cache_read": 339503744,
       "cache_write": 0,
       "date": "2026-12-08",
-      "events": 262,
-      "fresh_input": 2561128,
-      "output": 64380,
+      "events": 1428,
+      "fresh_input": 11196777,
+      "output": 512997,
       "platform": "codex",
-      "total": 89015268
+      "total": 351213518
     },
     {
       "cache_read": 1066097,
@@ -2908,24 +2908,24 @@
       "total": 1309509
     },
     {
-      "cache_read": 46992768,
+      "cache_read": 226495488,
       "cache_write": 0,
       "date": "2026-12-09",
-      "events": 285,
-      "fresh_input": 1293848,
-      "output": 172522,
+      "events": 1289,
+      "fresh_input": 6377386,
+      "output": 601775,
       "platform": "codex",
-      "total": 48459138
+      "total": 233474649
     },
     {
-      "cache_read": 194258816,
+      "cache_read": 369498752,
       "cache_write": 0,
       "date": "2026-12-10",
-      "events": 801,
-      "fresh_input": 2645106,
-      "output": 352560,
+      "events": 1936,
+      "fresh_input": 6616039,
+      "output": 830039,
       "platform": "codex",
-      "total": 197256482
+      "total": 376944830
     },
     {
       "cache_read": 2695633,
@@ -2938,14 +2938,14 @@
       "total": 3707879
     },
     {
-      "cache_read": 615117568,
+      "cache_read": 1006424192,
       "cache_write": 0,
       "date": "2026-12-11",
-      "events": 2828,
-      "fresh_input": 5538348,
-      "output": 961227,
+      "events": 5443,
+      "fresh_input": 13370855,
+      "output": 2599887,
       "platform": "codex",
-      "total": 621617143
+      "total": 1022394934
     },
     {
       "cache_read": 148427911,
@@ -2958,14 +2958,14 @@
       "total": 164604669
     },
     {
-      "cache_read": 552268928,
+      "cache_read": 1890001280,
       "cache_write": 0,
       "date": "2026-12-12",
-      "events": 4250,
-      "fresh_input": 9261232,
-      "output": 1019849,
+      "events": 11289,
+      "fresh_input": 25741287,
+      "output": 3571360,
       "platform": "codex",
-      "total": 562550009
+      "total": 1919313927
     },
     {
       "cache_read": 140392262,
@@ -2978,14 +2978,14 @@
       "total": 150953674
     },
     {
-      "cache_read": 635626624,
+      "cache_read": 1796369536,
       "cache_write": 0,
       "date": "2026-12-13",
-      "events": 4516,
-      "fresh_input": 10951119,
-      "output": 1863261,
+      "events": 10617,
+      "fresh_input": 28553215,
+      "output": 4456823,
       "platform": "codex",
-      "total": 648441004
+      "total": 1829379574
     },
     {
       "cache_read": 13051062,
@@ -2998,14 +2998,14 @@
       "total": 13894326
     },
     {
-      "cache_read": 423682816,
+      "cache_read": 479611904,
       "cache_write": 0,
       "date": "2026-12-14",
-      "events": 2241,
-      "fresh_input": 7487358,
-      "output": 919829,
+      "events": 2729,
+      "fresh_input": 9306841,
+      "output": 1160892,
       "platform": "codex",
-      "total": 432090003
+      "total": 490079637
     },
     {
       "cache_read": 5098211,
@@ -3018,14 +3018,14 @@
       "total": 6470121
     },
     {
-      "cache_read": 228627257,
+      "cache_read": 484727376,
       "cache_write": 0,
       "date": "2026-12-15",
-      "events": 1860,
-      "fresh_input": 4846766,
-      "output": 488322,
+      "events": 4105,
+      "fresh_input": 11000031,
+      "output": 1614689,
       "platform": "codex",
-      "total": 233962345
+      "total": 497342096
     },
     {
       "cache_read": 704361,
@@ -3038,14 +3038,14 @@
       "total": 799224
     },
     {
-      "cache_read": 919453377,
+      "cache_read": 1541272058,
       "cache_write": 0,
       "date": "2026-12-16",
-      "events": 5253,
-      "fresh_input": 8687224,
-      "output": 1202766,
+      "events": 8046,
+      "fresh_input": 15614284,
+      "output": 2253560,
       "platform": "codex",
-      "total": 929343367
+      "total": 1559139902
     },
     {
       "cache_read": 71460047,
@@ -3058,14 +3058,14 @@
       "total": 78282777
     },
     {
-      "cache_read": 374105662,
+      "cache_read": 378107967,
       "cache_write": 0,
       "date": "2026-12-17",
-      "events": 3057,
-      "fresh_input": 6186913,
-      "output": 761030,
+      "events": 3193,
+      "fresh_input": 7126924,
+      "output": 783900,
       "platform": "codex",
-      "total": 381053605
+      "total": 386018791
     },
     {
       "cache_read": 101108065,
@@ -3078,14 +3078,14 @@
       "total": 109455650
     },
     {
-      "cache_read": 594028325,
+      "cache_read": 834506105,
       "cache_write": 0,
       "date": "2026-12-18",
-      "events": 4614,
-      "fresh_input": 10715270,
-      "output": 1556794,
+      "events": 5788,
+      "fresh_input": 13096871,
+      "output": 2128196,
       "platform": "codex",
-      "total": 606300389
+      "total": 849731172
     },
     {
       "cache_read": 22254837,
@@ -3198,17 +3198,17 @@
       "total": 3521529
     }
   ],
-  "events": 412783,
+  "events": 471798,
   "first_recorded_date": "2026-04-03",
-  "generated_at": "2026-12-26T13:34:19.951225Z",
+  "generated_at": "2026-12-26T17:25:17.271240Z",
   "history_audit": {
     "antigravity": {
       "retained_events_not_in_latest": 24454,
       "retained_tokens_not_in_latest": 2975056575
     },
     "codex": {
-      "retained_events_not_in_latest": 0,
-      "retained_tokens_not_in_latest": 0
+      "retained_events_not_in_latest": 59015,
+      "retained_tokens_not_in_latest": 10642191377
     }
   },
   "last_recorded_date": "2026-12-26",
@@ -3233,7 +3233,7 @@
     },
     "codex": {
       "coverage_status": "partial",
-      "events": 350579,
+      "events": 409594,
       "execution_status": "complete",
       "label": "Codex",
       "last_successful_cutoff": "2026-12-26T12:53:11.108505Z",
@@ -3241,11 +3241,11 @@
       "latest_cutoff": "2026-12-26T12:53:11.108505Z",
       "source_errors": 0,
       "totals": {
-        "cache_read": 56555960678,
+        "cache_read": 66966275595,
         "cache_write": 0,
-        "fresh_input": 1346550557,
-        "output": 177187058,
-        "total": 58079698293
+        "fresh_input": 1552330985,
+        "output": 203283090,
+        "total": 68721889670
       },
       "undated_events": 0
     }
@@ -3254,11 +3254,11 @@
     "conflicted_events": 0,
     "coverage_status": "partial",
     "dated_totals": {
-      "cache_read": 62312311942,
+      "cache_read": 72722626859,
       "cache_write": 0,
-      "fresh_input": 1931751933,
-      "output": 212920532,
-      "total": 64456984407
+      "fresh_input": 2137532361,
+      "output": 239016564,
+      "total": 75099175784
     },
     "historical_account_completeness": "unknown",
     "note": "Recorded local history. Some history may be missing. Reused context is included; reasoning is part of output.",
@@ -3283,10 +3283,10 @@
   "timezone": "UTC",
   "title": "AI mileage",
   "totals": {
-    "cache_read": 62919138850,
+    "cache_read": 73329453767,
     "cache_write": 0,
-    "fresh_input": 2011486143,
-    "output": 216245955,
-    "total": 65146870948
+    "fresh_input": 2217266571,
+    "output": 242341987,
+    "total": 75789062325
   }
 }
