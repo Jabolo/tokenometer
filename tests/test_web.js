@@ -576,3 +576,21 @@ for(const execution_status of ['unknown','complete']){
     });
   }
 }
+
+test('a completed attempt alone does not establish a successful source read',()=>{
+  const missing={execution_status:'complete',source_errors:0,last_successful_cutoff:null};
+  for(const name of ['codex','antigravity']){
+    const select=name==='codex'?visitorReads(missing):visitorReads({},missing);
+    for(const choice of ['all',name]){
+      const view=select(choice);
+      assert.equal(view.warning,'true');
+      assert.match(view.text,/no successful read/i);
+      assert.equal(view.hidden,true);
+      assert.equal(view.clock,'');
+      const detail=view.lines.find(line=>line.toLowerCase().startsWith(name));
+      assert.match(detail,/latest attempt 26 Dec 2026/);
+      assert.match(detail,/no successful read recorded/);
+      assert.doesNotMatch(detail,/last successful read through/);
+    }
+  }
+});

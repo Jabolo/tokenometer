@@ -125,7 +125,7 @@ function selectedTotals() {
 }
 function chosenCutoff() {return selectedProviders().map(name=>data.providers[name].latest_cutoff).filter(Boolean).sort().at(-1);}
 function successfulCutoff(source) {
-  return source.last_successful_cutoff || (source.execution_status==='complete'&&source.source_errors===0?source.latest_cutoff:null);
+  return source.last_successful_cutoff;
 }
 function relativeReadTime(cutoff,now=new Date(),zone=data.timezone) {
   if(!cutoff)return 'No successful source read yet';
