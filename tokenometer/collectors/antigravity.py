@@ -25,6 +25,11 @@ from tokenometer.models import CollectionResult, UsageEvent, digest, utc_timesta
 
 
 _PROTO_LIMIT = 16 * 1024 * 1024
+# A generation can contain a long chat. Only the envelope and its chat may
+# exceed the ordinary limit. No counter, retry, timestamp or step may do so.
+_GENERATION_LIMIT = 24 * 1024 * 1024
+_MAX_GENERATION_FIELDS = 65_536
+_CHAT_FIELDS = frozenset({3, 4, 8, 9, 12, 17, 19, 21})
 _MAX_COUNTER = (1 << 63) - 1
 _BACKUP_TIMEOUT_ENV = "TOKENOMETER_ANTIGRAVITY_SNAPSHOT_TIMEOUT_SECONDS"
 _DEFAULT_BACKUP_SECONDS = 5.0
@@ -142,6 +147,7 @@ class _ProtoError(ValueError):
     _CODES = {
         "protobuf blob missing": "PROTO_BLOB_MISSING",
         "protobuf blob too large": "PROTO_BLOB_TOO_LARGE",
+        "too many generation fields": "GENERATION_FIELD_LIMIT",
         "truncated varint": "TRUNCATED_VARINT",
         "varint overflow": "VARINT_OVERFLOW",
         "invalid field number": "INVALID_FIELD_NUMBER",
@@ -189,6 +195,7 @@ class _Observation:
     model: str | None
     model_enum_id: int | None
     provider_enum_id: int | None
+    recovered_generation_bytes: int = 0
 
     def vector(self) -> tuple[int, int, int, int]:
         return tuple(self.counters[name] for name in _COUNTER_NAMES)  # type: ignore[return-value]
@@ -289,38 +296,53 @@ def _read_varint(data: bytes, position: int) -> tuple[int, int]:
     raise _ProtoError("varint overflow")
 
 
-def _decode_fields(data: object) -> list[_Field]:
+def _decode_fields(data: object, *, generation: str | None = None) -> list[_Field]:
+    """Validate all wire lengths, skipping irrelevant generation payloads."""
+    if generation not in (None, "envelope", "chat"):
+        raise ValueError("Invalid generation layer")
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise _ProtoError("protobuf blob missing")
     blob = bytes(data)
-    if len(blob) > _PROTO_LIMIT:
+    if len(blob) > (_GENERATION_LIMIT if generation else _PROTO_LIMIT):
         raise _ProtoError("protobuf blob too large")
     result: list[_Field] = []
     position = 0
+    oversized = len(blob) > _PROTO_LIMIT
+    seen = 0
     while position < len(blob):
+        if oversized:
+            seen += 1
+            if seen > _MAX_GENERATION_FIELDS:
+                raise _ProtoError("too many generation fields")
         tag, position = _read_varint(blob, position)
         number, wire = tag >> 3, tag & 7
         if number <= 0:
             raise _ProtoError("invalid field number")
+        keep = (generation is None or (generation == "envelope" and number == 1)
+                or (generation == "chat" and number in _CHAT_FIELDS))
         if wire == 0:
             value, position = _read_varint(blob, position)
         elif wire in (1, 5):
             size = 8 if wire == 1 else 4
             if position + size > len(blob):
                 raise _ProtoError("truncated fixed value")
-            value = blob[position : position + size]
+            if keep:
+                value = blob[position : position + size]
             position += size
         elif wire == 2:
             size, position = _read_varint(blob, position)
-            if size > _PROTO_LIMIT or position + size > len(blob):
+            limit = _GENERATION_LIMIT if generation == "envelope" and number == 1 else _PROTO_LIMIT
+            if size > limit or position + size > len(blob):
                 raise _ProtoError("truncated length-delimited value")
-            value = blob[position : position + size]
+            if keep:
+                value = blob[position : position + size]
             position += size
         else:
             # Groups are unsupported by the stored schema and rejected by the
             # pinned parser too; fail this record rather than guessing lengths.
             raise _ProtoError("unsupported wire type")
-        result.append(_Field(number, wire, value))
+        if keep:
+            result.append(_Field(number, wire, value))
     return result
 
 
@@ -620,13 +642,13 @@ def _parse_generation_blob(
     trajectory_timestamp: datetime | None,
     scan: _Scan,
 ) -> list[_Observation]:
-    outer = _decode_fields(blob)
+    outer = _decode_fields(blob, generation="envelope")
     chat_blobs = _values(outer, 1, 2)
     if any(item.number == 1 and item.wire != 2 for item in outer):
         raise _ProtoError("generation chat field has wrong wire type")
     result: list[_Observation] = []
     for chat_index, chat_blob in enumerate(chat_blobs):
-        chat = _decode_fields(bytes(chat_blob))
+        chat = _decode_fields(bytes(chat_blob), generation="chat")
         generation_time = None
         generation_infos = _values(chat, 9, 2)
         if any(item.number == 9 and item.wire != 2 for item in chat):
@@ -675,6 +697,9 @@ def _parse_generation_blob(
                 scan=scan,
             )
         )
+    if len(blob) > _PROTO_LIMIT:
+        for record in result:
+            record.recovered_generation_bytes = len(blob)
     return result
 
 
@@ -1226,6 +1251,56 @@ def _components(observations: Sequence[_Observation]) -> list[list[_Observation]
     return list(groups.values())
 
 
+def _recovery_facts(record: _Observation) -> tuple:
+    # A row address can be reused. Require actual IDs and preserve the original
+    # raw facts, including an absent field versus explicit zero.
+    return (
+        {alias for alias in record.aliases if alias.startswith("id:")},
+        record.conversation_hash, record.retry_index, record.timestamp,
+        record.model, record.model_enum_id, record.provider_enum_id,
+        record.raw_counter_fields,
+    )
+
+
+def _supported_components(
+    observations: Sequence[_Observation], scan: _Scan
+) -> Iterable[list[_Observation]]:
+    for group in _components(observations):
+        recovered = [record for record in group if record.recovered_generation_bytes]
+        if not recovered:
+            yield group
+            continue
+
+        # A newly readable generation may corroborate a stable event. It cannot
+        # establish a new key against an unseen retained ledger, upgrade an old
+        # key, bridge separate events or change their supporting measurements.
+        prior = [record for record in group if not record.recovered_generation_bytes]
+        if any(not record.identity_kinds for record in recovered):
+            code = "LARGE_GENERATION_IDENTITY_MISSING"
+        elif not prior:
+            code = "LARGE_GENERATION_UNCORROBORATED"
+        else:
+            expected = _recovery_facts(prior[0])
+            if all(_recovery_facts(record) == expected for record in group):
+                yield group
+                continue
+            code = "LARGE_GENERATION_EVIDENCE_MISMATCH"
+
+        scan.stats["quarantined_generation_groups"] += 1
+        scan.stats["quarantined_generation_observations"] += len(recovered)
+        scan.stats["event_status:generation_quarantined"] += 1
+        scan.warnings[code] += 1
+        for record in recovered:
+            _append_failure_diagnostic(scan, {
+                "source_ref": record.database_hash, "kind": record.source,
+                "index": record.source_index, "retry": record.retry_index,
+                "byte_size": record.recovered_generation_bytes, "error_code": code,
+            })
+        # Dropping observations alone leaves old events connected by their
+        # discarded aliases. Rebuild the original components before aggregation.
+        yield from _components(prior)
+
+
 def _component_conflicts(group: Sequence[_Observation]) -> bool:
     by_alias: dict[str, list[_Observation]] = defaultdict(list)
     for observation in group:
@@ -1349,7 +1424,7 @@ def _aggregate(scan: _Scan, cutoff: datetime) -> list[UsageEvent]:
             eligible.append(observation)
 
     events: list[UsageEvent] = []
-    for group in _components(eligible):
+    for group in _supported_components(eligible, scan):
         aliases = {alias for record in group for alias in record.aliases}
         key = _event_key(aliases)
         conflict = _component_conflicts(group)
@@ -1500,7 +1575,10 @@ def collect(
         scan.stats.setdefault(key, 0)
     for name in _FIELD_NAMES.values():
         scan.stats.setdefault("counter_fields_observed:" + name, 0)
-    scan.stats["errors"] = int(scan.stats["read_errors"] + scan.stats["schema_errors"])
+    scan.stats["errors"] = int(
+        scan.stats["read_errors"] + scan.stats["schema_errors"]
+        + scan.stats["quarantined_generation_groups"]
+    )
     scan.stats["source_records"] = len(scan.observations)
     scan.stats["cache_used"] = 0
     scan.stats["cache_ignored"] = int(cache is not None)
