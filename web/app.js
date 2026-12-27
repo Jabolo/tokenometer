@@ -168,7 +168,7 @@ function preciseRead(value) {
 function errorCount(source) {
   return source.source_errors+' source error'+(source.source_errors===1?'':'s');
 }
-function sourceReadLine(source) {
+function sourceReadLine(source,now) {
   const cutoff=successfulCutoff(source);
   const fields=[`${source.label} (${data.timezone})`];
   if(source.execution_status==='partial') {
@@ -181,7 +181,7 @@ function sourceReadLine(source) {
     else if(compareReads(attempt,cutoff)>0)fields.push(`newer attempt ${preciseRead(attempt)}`);
   }
   if(source.source_errors)fields.push(errorCount(source));
-  if(cutoff&&Date.parse(cutoff)>Date.now())fields.push('Source read time is in the future');
+  if(cutoff&&compareReads(cutoff,now)>0)fields.push('Source read time is in the future');
   else if(cutoff)fields.push(`last successful read through ${preciseRead(cutoff)}`);
   else fields.push('no successful read recorded');
   if(source.coverage_status==='partial')fields.push('partial history');
@@ -201,17 +201,24 @@ function renderCountDetails(sources) {
   parts.push('Total  '+number.format(selectedTotals().total));
   $('total-components').textContent=parts.join('\n');
 }
+// Match the source freshness check. Age and history coverage are independent.
+function staleRead(value,now) {
+  const threshold=new Date(now.getTime()-36*60*60*1000).toISOString();
+  return compareReads(value,threshold)<0;
+}
 // Keep attempts separate from successful reads, even when both occurred today.
 function readSummary(sources,now=new Date()) {
+  const current=now.toISOString();
   const reads=sources.map(successfulCutoff);
   const same=reads.every(value=>value===reads[0]||compareReads(value,reads[0])===0);
   const minutes=reads.filter(Boolean).map(value=>Math.floor(Date.parse(value)/60000));
   const showSeconds=!same&&new Set(minutes).size<minutes.length;
   const describe=value=>{
     if(!value)return 'no successful read';
-    if(Date.parse(value)>now.getTime())return 'read time in the future';
+    if(compareReads(value,current)>0)return 'read time in the future';
     const stamp=showSeconds?preciseRead(value):timeText(value).replace(/(\d{2}:\d{2}):\d{2}/,'$1');
     const age=relativeReadTime(value,now).replace(/^Updated /,'');
+    if(staleRead(value,now))return `${stamp} (${age}, stale)`;
     return age==='today'?stamp:`${stamp} (${age})`;
   };
   const issues=sources.flatMap(source=>{
@@ -221,24 +228,28 @@ function readSummary(sources,now=new Date()) {
     return warning?[source.label+' '+warning]:[];
   });
   if(reads.every(value=>!value))return [...issues,'No successful read'].join(' · ');
-  if(same&&Date.parse(reads[0])>now.getTime())return [...issues,'Source read time in the future'].join(' · ');
+  if(same&&compareReads(reads[0],current)>0)return [...issues,'Source read time in the future'].join(' · ');
   const stamp=same?(issues.length?'Last successful read · ':'Read · ')+describe(reads[0]):
-    (reads.every(v=>v&&Date.parse(v)<=now.getTime())?'Successful reads · ':'')+sources.map((source,i)=>source.label+' '+describe(reads[i])).join(' · ');
+    (reads.every(v=>v&&compareReads(v,current)<=0)?'Successful reads · ':'')+sources.map((source,i)=>source.label+' '+describe(reads[i])).join(' · ');
   return [...issues,stamp].join(' · ');
 }
 function renderFreshness() {
   const sources=selectedProviders().map(name=>data.providers[name]);
   renderCountDetails(sources);
-  const summary=readSummary(sources);
+  const now=new Date(Date.now());
+  const current=now.toISOString();
+  const summary=readSummary(sources,now);
   $('read-summary').textContent=summary;
   $('read-summary').setAttribute('data-warning',String(sources.some(source=>{
     const value=successfulCutoff(source);
-    return !value||compareReads(source.latest_cutoff,value)>0||Date.parse(value)>Date.now()||Date.now()-Date.parse(value)>48*60*60*1000||source.execution_status!=='complete'||source.source_errors>0;
+    return !value||compareReads(source.latest_cutoff,value)>0||
+      compareReads(value,current)>0||staleRead(value,now)||
+      source.execution_status!=='complete'||source.source_errors>0;
   })));
   const reads=sources.map(successfulCutoff);
-  const oldest=reads.every(value=>value&&Date.parse(value)<=Date.now())?reads.slice().sort(compareReads)[0]:null;
+  const oldest=reads.every(value=>value&&compareReads(value,current)<=0)?reads.slice().sort(compareReads)[0]:null;
   $('report-generated').textContent=`Report generated ${timeText(data.generated_at)}`;
-  $('collected-label').textContent=sources.map(sourceReadLine).join('\n');
+  $('collected-label').textContent=sources.map(source=>sourceReadLine(source,current)).join('\n');
   const label=reads.length>1?'Oldest successful source read in your time':'Source read in your time';
   $('local-read-time').textContent=oldest?`${label}: ${visitorTimeText(oldest)}.`:'';
   $('local-read-time').hidden=!oldest;
