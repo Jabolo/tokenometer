@@ -3198,19 +3198,19 @@
       "total": 1105183580
     },
     {
-      "cache_read": 447473896,
+      "cache_read": 448582416,
       "cache_write": 0,
       "date": "2026-12-27",
-      "events": 2918,
-      "fresh_input": 6542993,
-      "output": 1127653,
+      "events": 2935,
+      "fresh_input": 6625763,
+      "output": 1133569,
       "platform": "codex",
-      "total": 455144542
+      "total": 456341748
     }
   ],
-  "events": 482502,
+  "events": 482519,
   "first_recorded_date": "2026-04-03",
-  "generated_at": "2026-12-27T17:46:03.786505Z",
+  "generated_at": "2026-12-27T19:14:37.880484Z",
   "history_audit": {
     "antigravity": {
       "retained_events_not_in_latest": 24454,
@@ -3243,19 +3243,19 @@
     },
     "codex": {
       "coverage_status": "partial",
-      "events": 420298,
+      "events": 420315,
       "execution_status": "complete",
       "label": "Codex",
       "last_successful_cutoff": "2026-12-27T17:15:25.047096Z",
-      "latest_capture_completed_at": "2026-12-27T17:35:30.472274Z",
-      "latest_cutoff": "2026-12-27T17:15:25.047096Z",
+      "latest_capture_completed_at": "2026-12-27T19:04:48.953312Z",
+      "latest_cutoff": "2026-12-27T19:01:55.305522Z",
       "source_errors": 0,
       "totals": {
-        "cache_read": 68493394824,
+        "cache_read": 68494503344,
         "cache_write": 0,
-        "fresh_input": 1577617946,
-        "output": 207683493,
-        "total": 70278696263
+        "fresh_input": 1577700716,
+        "output": 207689409,
+        "total": 70279893469
       },
       "undated_events": 0
     }
@@ -3264,11 +3264,11 @@
     "conflicted_events": 0,
     "coverage_status": "partial",
     "dated_totals": {
-      "cache_read": 74249746088,
+      "cache_read": 74250854608,
       "cache_write": 0,
-      "fresh_input": 2162819322,
-      "output": 243416967,
-      "total": 76655982377
+      "fresh_input": 2162902092,
+      "output": 243422883,
+      "total": 76657179583
     },
     "historical_account_completeness": "unknown",
     "note": "Recorded local history. Some history may be missing. Reused context is included; reasoning is part of output.",
@@ -3293,10 +3293,10 @@
   "timezone": "UTC",
   "title": "AI mileage",
   "totals": {
-    "cache_read": 74856572996,
+    "cache_read": 74857681516,
     "cache_write": 0,
-    "fresh_input": 2242553532,
-    "output": 246742390,
-    "total": 77345868918
+    "fresh_input": 2242636302,
+    "output": 246748306,
+    "total": 77347066124
   }
 }
