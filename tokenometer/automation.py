@@ -168,7 +168,8 @@ def load_config(path: Path) -> dict[str, Any]:
             or not re.fullmatch(r"[^@\s]+@" + re.escape(_GITHUB_NOREPLY_DOMAIN), identity["email"])):
         raise AutomationError("invalid_config")
     deployment = raw["deployment"]
-    if (not isinstance(deployment, dict) or set(deployment) != {"mode"}
+    if (not isinstance(deployment, dict) or set(deployment) not in ({"mode"}, {"mode", "role"})
+            or deployment.get("role", "single") not in ("single", "contributor", "combined")
             or not isinstance(deployment["mode"], str)
             or deployment["mode"] not in SUPPORTED_DEPLOYMENTS):
         raise AutomationError("invalid_config")
@@ -282,7 +283,7 @@ def _same_day_state(state: dict[str, Any], local_day: str) -> dict[str, Any] | N
     if recorded_date < current_date:
         return None
 
-    allowed_statuses = {"running", "failed", "interrupted", "published", "unchanged"}
+    allowed_statuses = {"running", "failed", "interrupted", "published", "unchanged", "collected"}
     status = state.get("last_status")
     if not isinstance(status, str) or status not in allowed_statuses:
         raise AutomationError("state_invalid")
@@ -321,7 +322,7 @@ def _same_day_state(state: dict[str, Any], local_day: str) -> dict[str, Any] | N
     if status == "running":
         if started_at is None or completed_at is not None or next_retry_at is not None or reason is not None:
             raise AutomationError("state_invalid")
-    elif status in {"published", "unchanged"}:
+    elif status in {"published", "unchanged", "collected"}:
         if started_at is None or completed_at is None or next_retry_at is not None or reason is not None:
             raise AutomationError("state_invalid")
     else:
@@ -523,6 +524,89 @@ def _has_explicit_incompleteness(value: dict[str, Any]) -> bool:
     return False
 
 
+def _publisher_role(config: dict[str, Any]) -> str:
+    return config.get("deployment", {}).get("role", "single")
+
+
+def _require_writer(config: dict[str, Any]) -> None:
+    role = _publisher_role(config)
+    if role == "contributor":
+        raise AutomationError("contributor_cannot_publish")
+    if role == "combined" and config.get("_verified_projection") is None:
+        raise AutomationError("combined_history_required")
+
+
+def _guard_combined_history(config: dict[str, Any], candidate: dict[str, Any],
+                            previous: dict[str, Any] | None) -> None:
+    """Bind the host reconciler's approved pair to this exact publication attempt.
+
+    Day totals alone cannot show whether another device disappeared. The private
+    caller supplies both independent projections in memory after checking event
+    identities. Neither the file config nor the public aggregate may supply them.
+    """
+    _require_writer(config)
+    verified = config.get("_verified_projection")
+    if verified is not None:
+        baseline, projected = verified
+        if previous is None or previous != baseline:
+            raise AutomationError("combined_parent_changed")
+        if candidate != projected:
+            raise AutomationError("combined_candidate_changed")
+        return
+
+    # A complete read with a newer observation than its successful cutoff
+    # cannot be advanced by the ordinary single-machine publisher. Protect the
+    # first split transition as well as a later return to aligned read times.
+    for snapshot in (previous, candidate):
+        if snapshot and any(source["execution_status"] == "complete"
+                            and source["latest_cutoff"] != source["last_successful_cutoff"]
+                            for source in snapshot["providers"].values()):
+            raise AutomationError("combined_history_required")
+
+
+def _guard_history(candidate: dict[str, Any], previous: dict[str, Any]) -> None:
+    """Compare two validated exports. Legitimate reductions need a reviewed correction."""
+    from .release_guard import COUNTERS
+
+    if candidate["timezone"] != previous["timezone"]:
+        raise AutomationError("history_timezone_changed")
+    if _parse_utc_timestamp(candidate["generated_at"]) < _parse_utc_timestamp(previous["generated_at"]):
+        raise AutomationError("history_export_stale")
+    if any(field in previous and field not in candidate for field in ("agents", "history_audit")):
+        raise AutomationError("history_evidence_missing")
+
+    def index(data):
+        rows = {(row["platform"], row["date"]): row for row in data["daily"]}
+        # An unchanged combined undated total can hide a shift between providers.
+        undated = {p: dict(state["totals"], events=state["undated_events"])
+                   for p, state in data["providers"].items()}
+        for (provider, _), row in rows.items():
+            for field in COUNTERS:
+                undated[provider][field] -= row[field]
+        return rows, undated
+
+    before, old_unknown = index(previous)
+    after, new_unknown = index(candidate)
+    for provider, old in previous["providers"].items():
+        new = candidate["providers"][provider]
+        for field in ("latest_cutoff", "latest_capture_completed_at", "last_successful_cutoff"):
+            if old[field] and (not new[field] or _parse_utc_timestamp(new[field]) < _parse_utc_timestamp(old[field])):
+                raise AutomationError("history_read_stale")
+        if any(new_unknown[provider][k] < v for k, v in old_unknown[provider].items()):
+            raise AutomationError("history_reduction")
+    for key, row in before.items():
+        if key not in after or any(after[key][f] < row[f] for f in (*COUNTERS, "events")):
+            raise AutomationError("history_reduction")
+    supplements = {r["date"]: r["total"] for r in candidate.get("supplemental_daily", ())}
+    for row in previous.get("supplemental_daily", ()):
+        day, amount = row["date"], row["total"]
+        if day in supplements:
+            if supplements[day] != amount:
+                raise AutomationError("history_supplement_changed")
+        elif after.get(("codex", day), {}).get("total", 0) < amount:
+            raise AutomationError("history_supplement_missing")
+
+
 def _guard_empty_degraded_candidate(candidate: dict[str, Any],
                                     previous: dict[str, Any] | None) -> None:
     """Keep an empty failed snapshot from clearing published history.
@@ -551,7 +635,8 @@ def _git(args: list[str], *, cwd: Path, deadline: float,
     code, stdout, _stderr = _run_process(command, cwd=cwd, deadline=deadline)
     if code != 0:
         raise AutomationError(failure_code)
-    return stdout.strip()
+    # A Git blob is payload, not a status line. Trimming could hide invalid JSON.
+    return stdout if args[:2] == ["cat-file", "blob"] else stdout.strip()
 
 
 def _quarantine_clone(config: dict[str, Any], clone: Path) -> None:
@@ -736,9 +821,35 @@ def _write_quality_report(path: Path | None, previous: dict[str, Any] | None,
                 pass
 
 
+def _object_id(clone: Path, ref: str, deadline: float) -> str:
+    oid = _git(["rev-parse", "--verify", ref], cwd=clone, deadline=deadline)
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", oid):
+        raise AutomationError("staged_aggregate_changed")
+    return oid
+
+
+def _validated_index_blob(clone: Path, expected: dict[str, Any], deadline: float) -> str:
+    """Bind the checked aggregate to immutable Git content, even after a clean filter."""
+    from .release_guard import MAX_FILE_BYTES, _unique_pairs, validate_public_payload
+
+    oid = _object_id(clone, ":web/data.json", deadline)
+    size = _git(["cat-file", "-s", oid], cwd=clone, deadline=deadline)
+    if not size.isdecimal() or len(size) > 10 or int(size) > MAX_FILE_BYTES:
+        raise AutomationError("staged_aggregate_changed")
+    try:
+        raw = _git(["cat-file", "blob", oid], cwd=clone, deadline=deadline)
+        data = validate_public_payload(json.loads(raw, object_pairs_hook=_unique_pairs))
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise AutomationError("staged_aggregate_changed") from None
+    if data != expected:
+        raise AutomationError("staged_aggregate_changed")
+    return oid
+
+
 def _publish(config: dict[str, Any], staged_data: Path, deadline: float,
              validated: dict[str, Any] | None = None,
              log_path: Path | None = None) -> str:
+    _require_writer(config)
     validated = validated if validated is not None else _release_guard(config, staged_data)
     clone = _ensure_clone(config, deadline, log_path=log_path)
     web_dir = clone / "web"
@@ -763,7 +874,16 @@ def _publish(config: dict[str, Any], staged_data: Path, deadline: float,
         _write_quality_report(report_path, current, validated, "unchanged", log_path)
         return "unchanged"
 
+    # Re-evaluate the freshly synchronized public baseline on every retry.
+    if _release_guard(config, staged_data) != validated:
+        raise AutomationError("staged_aggregate_changed")
+    _guard_combined_history(config, validated, current)
+    if current is not None:
+        _guard_history(validated, current)
+
     _atomic_public_copy(staged_data, destination)
+    if _release_guard(config, destination) != validated:
+        raise AutomationError("staged_aggregate_changed")
     # Release policy is checked against the selected path before Git sees it.
     _check_selected_path(config, clone, deadline)
     _git(["add", "--", "web/data.json"], cwd=clone, deadline=deadline)
@@ -772,16 +892,20 @@ def _publish(config: dict[str, Any], staged_data: Path, deadline: float,
     if staged.splitlines() != ["web/data.json"]:
         raise AutomationError("staged_path_set_invalid")
     _git(["diff", "--cached", "--check"], cwd=clone, deadline=deadline)
+    blob = _validated_index_blob(clone, validated, deadline)
     identity = config["git_identity"]
     _git(["-c", "user.name=" + identity["name"], "-c", "user.email=" + identity["email"],
           "commit", "-m", "Update AI mileage aggregate"], cwd=clone, deadline=deadline)
-    committed = _git(["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+    revision = _object_id(clone, "HEAD", deadline)
+    if _object_id(clone, revision + ":web/data.json", deadline) != blob:
+        raise AutomationError("staged_aggregate_changed")
+    committed = _git(["diff-tree", "--no-commit-id", "--name-only", "-r", revision],
                      cwd=clone, deadline=deadline)
     if committed.splitlines() != ["web/data.json"]:
         raise AutomationError("commit_path_set_invalid")
     if _git(["status", "--porcelain", "--untracked-files=all"], cwd=clone, deadline=deadline):
         raise AutomationError("clone_dirty_after_commit")
-    _git(["push", "origin", "HEAD:refs/heads/" + DEFAULT_BRANCH], cwd=clone,
+    _git(["push", "origin", revision + ":refs/heads/" + DEFAULT_BRANCH], cwd=clone,
          deadline=deadline, failure_code="git_push_failed")
     _write_quality_report(report_path, current, validated, "published", log_path)
     return "published"
@@ -949,7 +1073,11 @@ def _perform_locked_attempt(config: dict[str, Any], *, deadline: float,
         _append_log(log_path, "aggregate_validation_failed", failure_reason=_failure_reason(exc))
         raise
     _append_log(log_path, "aggregate_validation_finished")
-    result_status = _publish_with_retry(config, aggregate, deadline, validated, log_path)
+    # A local handoff is neither a transfer acknowledgement nor a publication.
+    if _publisher_role(config) == "contributor":
+        result_status = "collected"
+    else:
+        result_status = _publish_with_retry(config, aggregate, deadline, validated, log_path)
     _append_log(log_path, result_status, events=summary["events"],
                 total_tokens=summary["total_tokens"], coverage_status=summary["coverage_status"])
     return {"status": result_status, "coverage_status": summary["coverage_status"],
@@ -958,7 +1086,7 @@ def _perform_locked_attempt(config: dict[str, Any], *, deadline: float,
 
 
 def _dry_run(config: dict[str, Any]) -> dict[str, Any]:
-    return {"status": "dry_run", "schedule": "09:15 Europe/Warsaw",
+    return {"status": "dry_run", "role": _publisher_role(config), "schedule": "09:15 Europe/Warsaw",
             "branch": DEFAULT_BRANCH, "deployment": config["deployment"]["mode"],
             "max_runtime_seconds": config["max_runtime_seconds"]}
 
@@ -968,6 +1096,8 @@ def run_automation(config_path: Path, *, dry_run: bool = False,
     config = load_config(config_path)
     if dry_run:
         return _dry_run(config)
+    if _publisher_role(config) == "combined":
+        _require_writer(config)  # A single local scan cannot attest a joined export.
     if type(retry_now) is not bool:
         raise AutomationError("invalid_retry_option")
     clock_override = now
@@ -998,7 +1128,7 @@ def run_automation(config_path: Path, *, dry_run: bool = False,
             log_path = config["private_dir"] / "logs" / log_name
             stored_state = _read_state(state_path)
             state = _same_day_state(stored_state, local_day)
-            if state is not None and state["last_status"] in {"published", "unchanged"}:
+            if state is not None and state["last_status"] in {"published", "unchanged", "collected"}:
                 return {"status": "already_attempted", "local_date": local_day}
 
             if state is not None and state["last_status"] == "running":

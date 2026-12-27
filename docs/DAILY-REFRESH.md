@@ -1,6 +1,6 @@
 # Daily private refresh and aggregate publication
 
-The optional macOS LaunchAgent checks at 09:15 in the Mac's system timezone, every 15 minutes, and once when the user logs in. Set the Mac system timezone to Europe/Warsaw before installation; the installer checks this and never changes it. The runner returns before collection until 09:15 Warsaw time. A private local-day marker permits at most three collection attempts per Warsaw calendar day, with at least 15 minutes between failed attempts. A manual `--retry-now` invocation can bypass only that cooldown; the lock, daily cap, due time, and same-day success guard still apply. A published or unchanged result ends collection for that day. Legacy same-day state without an attempt count consumes one attempt when upgraded. A stale `running` marker is recovered as interrupted only after the exclusive lock is acquired.
+The optional macOS LaunchAgent checks at 09:15 in the Mac's system timezone, every 15 minutes, and once when the user logs in. Set the Mac system timezone to Europe/Warsaw before installation; the installer checks this and never changes it. The runner returns before collection until 09:15 Warsaw time. A private local-day marker permits at most three collection attempts per Warsaw calendar day, with at least 15 minutes between failed attempts. A manual `--retry-now` invocation can bypass only that cooldown; the lock, daily cap, due time, and same-day success guard still apply. A publisher finishes the day with `published` or `unchanged`. A contributor finishes local capture with `collected`. Transfer and delivery each require their own receipt. Legacy same-day state without an attempt count consumes one attempt when upgraded. A stale `running` marker is recovered as interrupted only after the exclusive lock is acquired.
 
 Each collection attempt gets the configured overall runtime limit. After aggregate validation, that attempt allows up to two publication attempts using the same private aggregate, with one cancellable five-second wait after an eligible Git clone, fetch, or push failure. It never repeats collection inside that publication retry. Failed captures are kept under `.local/daily-refresh/attempts/`; after the daily cap, collection waits for the next local day.
 
@@ -74,6 +74,22 @@ Create `.local/daily-refresh.json` with mode `0600`. Do not put access tokens, S
 
 Choose an absolute, stable Python executable path, such as a package manager's `opt` symlink, instead of a versioned installation path. The installer validates its current executable target and stores the configured path without resolving the symlink. After changing the path or upgrading from an older installer that resolved it, reinstall the LaunchAgent to replace its saved environment.
 
+## Device roles and continuity
+
+The optional private field `deployment.role` has three values. Check the effective role in the refresh command's dry run before changing an existing installation.
+
+| Role | What a successful check means |
+| --- | --- |
+| `single` (default) | One local ledger supplies the complete export for this installation. Use this only for a single source of truth. |
+| `contributor` | Collection and validation finish with `collected`. The capture stays private for transfer. The daily job runs no Git publication commands. Transfer and acceptance need separate receipts. |
+| `combined` | The trusted private reconciler must supply the independently rebuilt parent and proposed aggregate in memory. Running the local refresh command alone fails with `combined_history_required` before collection. |
+
+The combined publisher checks the pair again against the synchronized baseline on each write attempt. Its private caller must first check the retained record identities and counters, both independent observations, exclusions and duplicate handling. A matching pair binds the aggregate to that work. It cannot authenticate the caller. Never construct the pair from the upload file or supply it in JSON configuration.
+
+The ordinary publisher rejects a completed observation with a different last successful read time, including an attempt to replace that split history. Single-host partial recovery remains available. A device that is offline keeps its prior successful cutoff. No role changes a schedule, initiates a transfer, proves a device was powered off or certifies lifetime account coverage.
+
+For any changed export, the publisher checks the timezone, dated counters by provider, undated balances, supplements and previously recorded read times. A reduction needs separate review, including a legitimate correction. The publisher validates the indexed data and pushes the specific commit containing that blob. A subsequent deployment and independent public readback are still required.
+
 ## Preview and install
 
 Check the configuration and job plan without scanning history or changing launchd:
@@ -95,7 +111,7 @@ To recover a failed or interrupted attempt before its cooldown expires, run the 
 python3 -m tokenometer.automation run --config .local/daily-refresh.json --retry-now
 ```
 
-The override still observes the 09:15 due time, exclusive lock, three-attempt daily cap, and same-day published or unchanged guard. Scheduled 15-minute checks resume automatically after a cooldown; they become no-ops after a successful publication or unchanged result for that local day.
+The override still observes the 09:15 due time, exclusive lock, three-attempt daily cap, and same-day completion guard. Checks resume after a failed attempt cools down. They skip further collection that day after `published`, `unchanged` or contributor-only `collected`.
 
 Install after reviewing the dry-run output:
 

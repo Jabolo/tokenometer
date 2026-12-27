@@ -90,6 +90,16 @@ def empty_aggregate(*, failed=False):
     return value
 
 
+def committed_git(args, root):
+    """Simulate the immutable index blob and the exact revision sent to origin."""
+    if args[:2] == ["rev-parse", "--verify"]:
+        return "a" * 40 if args[2] == "HEAD" else "b" * 40
+    if args[:1] == ["cat-file"]:
+        data = (root / "web/data.json").read_bytes()
+        return str(len(data)) if args[1] == "-s" else data.decode()
+    return ""
+
+
 class AutomationTests(unittest.TestCase):
     def _private_config(self, root: Path) -> tuple[Path, dict]:
         project = root / "tokenometer"
@@ -769,9 +779,9 @@ class AutomationTests(unittest.TestCase):
             def fake_git(args, *, cwd, deadline, **_kwargs):
                 if args == ["diff", "--cached", "--name-only", "--no-renames"]:
                     return "web/data.json"
-                if args == ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]:
+                if args == ["diff-tree", "--no-commit-id", "--name-only", "-r", "a" * 40]:
                     return "web/data.json"
-                return ""
+                return committed_git(args, clone)
 
             with patch.object(automation, "_run_process", side_effect=empty_refresh), \
                     patch.object(automation, "_ensure_clone", return_value=clone), \
@@ -990,7 +1000,7 @@ class AutomationTests(unittest.TestCase):
             def fake_git(args, **kwargs):
                 if args[:3] == ["diff", "--cached", "--name-only"]: return "web/data.json"
                 if args[:2] == ["diff-tree", "--no-commit-id"]: return "web/data.json"
-                return ""
+                return committed_git(args, clone)
             def build(old, new):
                 self.assertEqual(old, previous)
                 self.assertEqual(new, current)
@@ -1023,7 +1033,7 @@ class AutomationTests(unittest.TestCase):
             def fake_git(args, **kwargs):
                 if args[:3] == ["diff", "--cached", "--name-only"]: return "web/data.json"
                 if args[:2] == ["diff-tree", "--no-commit-id"]: return "web/data.json"
-                return ""
+                return committed_git(args, clone)
             with patch.object(automation, "_ensure_clone", return_value=clone), \
                  patch.object(automation, "_release_guard", side_effect=lambda c, p: json.loads(p.read_text())), \
                  patch.object(automation, "_check_selected_path"), \
@@ -1059,7 +1069,7 @@ class AutomationTests(unittest.TestCase):
                 if args[:3] == ["diff", "--cached", "--name-only"]: return "web/data.json"
                 if args[:2] == ["diff-tree", "--no-commit-id"]: return "web/data.json"
                 if args[0] == "push": raise automation.AutomationError("git_push_failed")
-                return ""
+                return committed_git(args, clone)
             with patch.object(automation, "_ensure_clone", return_value=clone), \
                  patch.object(automation, "_release_guard", side_effect=lambda c, p: json.loads(p.read_text())), \
                  patch.object(automation, "_check_selected_path"), \
@@ -1071,6 +1081,293 @@ class AutomationTests(unittest.TestCase):
             reports = list(attempt.glob("quality-report-*.json"))
             self.assertEqual(len(reports), 1)
             self.assertEqual(json.loads(reports[0].read_text())["publication_status"], "candidate")
+
+    def test_checked_history_cannot_be_replaced_with_a_smaller_nonempty_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path, _ = self._private_config(root)
+            config = automation.load_config(config_path)
+            clone = root / "repo"
+            (clone / "web").mkdir(parents=True)
+            released = clone / "web/data.json"
+            released.write_text(json.dumps(aggregate(total=1400)))
+            staged = root / "candidate.json"
+            candidate = aggregate(total=450)
+            staged.write_text(json.dumps(candidate))
+            with patch.object(automation, "_ensure_clone", return_value=clone), \
+                 patch.object(automation, "_atomic_public_copy") as copy, \
+                 patch.object(automation, "_git") as git, \
+                 self.assertRaisesRegex(automation.AutomationError, "history_reduction"):
+                automation._publish(config, staged, time.monotonic() + 30, candidate)
+            copy.assert_not_called()
+            git.assert_not_called()
+            self.assertEqual(json.loads(released.read_text())["totals"]["total"], 1400)
+
+    def test_swapped_aggregate_is_rejected_after_copy_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path, _ = self._private_config(root)
+            config = automation.load_config(config_path)
+            clone = root / "repo"
+            (clone / "web").mkdir(parents=True)
+            released = clone / "web/data.json"
+            released.write_text(json.dumps(aggregate(total=1400)))
+            staged = root / "candidate.json"
+            candidate = aggregate(total=1450)
+            staged.write_text(json.dumps(candidate))
+            copy = automation._atomic_public_copy
+
+            def swap(source, destination):
+                source.write_text(json.dumps(aggregate(total=450)))
+                copy(source, destination)
+
+            with patch.object(automation, "_ensure_clone", return_value=clone), \
+                 patch.object(automation, "_atomic_public_copy", side_effect=swap) as mocked_copy, \
+                 patch.object(automation, "_check_selected_path") as check, \
+                 patch.object(automation, "_git") as git, \
+                 self.assertRaisesRegex(automation.AutomationError, "staged_aggregate_changed"):
+                automation._publish(config, staged, time.monotonic() + 30, candidate)
+            mocked_copy.assert_called_once()
+            check.assert_not_called()
+            git.assert_not_called()
+
+    def test_history_is_compared_to_the_new_baseline_after_a_push_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path, _ = self._private_config(root)
+            config = automation.load_config(config_path)
+            clone = root / "clone"
+            (clone / "web").mkdir(parents=True)
+            staged = root / "candidate.json"
+            candidate = aggregate(total=450)
+            staged.write_text(json.dumps(candidate))
+            synchronized = iter([aggregate(total=100), aggregate(total=1400)])
+
+            def sync(*args, **kwargs):
+                (clone / "web/data.json").write_text(json.dumps(next(synchronized)))
+                return clone
+
+            with patch.object(automation, "_ensure_clone", side_effect=sync), \
+                 patch.object(automation, "_atomic_public_copy",
+                              side_effect=automation.AutomationError("git_push_failed")) as copy, \
+                 patch.object(automation, "_append_log"), patch.object(automation.time, "sleep"), \
+                 self.assertRaisesRegex(automation.AutomationError, "history_reduction"):
+                automation._publish_with_retry(config, staged, time.monotonic() + 30, candidate, root / "log")
+            copy.assert_called_once()
+
+    def test_device_roles_do_not_fall_back_to_a_single_host_publisher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, raw = self._private_config(root)
+            for role in ("combined", "contributor"):
+                raw["deployment"]["role"] = role
+                path.write_text(json.dumps(raw))
+                cfg = automation.load_config(path)
+                self.assertEqual(automation.run_automation(path, dry_run=True)["role"], role)
+                with patch.object(automation, "_ensure_clone") as clone, \
+                     self.assertRaisesRegex(automation.AutomationError,
+                                            "combined_history_required|contributor_cannot_publish"):
+                    automation._publish(cfg, root/"unused.json", time.monotonic()+10, aggregate())
+                clone.assert_not_called()
+            for role in ("", "unknown", None, {}, 1):
+                raw["deployment"]["role"] = role
+                path.write_text(json.dumps(raw))
+                with self.assertRaisesRegex(automation.AutomationError, "invalid_config"):
+                    automation.load_config(path)
+            raw["deployment"] = {"mode": "github_actions_pages", "role": "combined"}
+            raw["_verified_projection"] = [aggregate(), aggregate()]
+            path.write_text(json.dumps(raw))
+            with self.assertRaisesRegex(automation.AutomationError, "invalid_config"):
+                automation.load_config(path)
+
+    def test_combined_snapshots_require_proof_even_for_partial_or_aligned_reads(self):
+        earlier = aggregate(total=1400)
+        new = aggregate(total=1450)
+        opts = {"deployment": {"role": "combined"}}
+        for status in ("complete", "partial", "unknown"):
+            for cutoff in ("2026-10-22T09:15:00Z", "2026-10-22T10:00:00Z"):
+                new["providers"]["codex"].update(execution_status=status, latest_cutoff=cutoff)
+                with self.assertRaisesRegex(automation.AutomationError, "combined_history_required"):
+                    automation._guard_combined_history(opts, new, earlier)
+                if status == "partial":
+                    automation._guard_combined_history({}, new, earlier)
+                # A trusted reconciler computed a different total with the lost device retained.
+                with self.assertRaisesRegex(automation.AutomationError, "combined_candidate_changed"):
+                    automation._guard_combined_history(
+                        dict(opts, _verified_projection=(earlier, aggregate(total=1850))), new, earlier)
+
+    def test_contributor_completes_only_local_collection_and_keeps_capture_for_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, raw = self._private_config(root)
+            raw["deployment"]["role"] = "contributor"
+            path.write_text(json.dumps(raw))
+            now = datetime.now(timezone.utc).replace(hour=12, minute=0)
+            def capture(args, **kwargs):
+                file = Path(args[args.index("--public-output") + 1])
+                file.write_text(json.dumps(aggregate(total=1450)))
+                return 0, json.dumps({"summary": {"events":1, "total_tokens":1450,
+                                                  "coverage_status":"partial"}}), ""
+            with patch.object(automation, "_run_process", side_effect=capture) as reader, \
+                 patch.object(automation, "_publish_with_retry") as publish, \
+                 patch.object(automation, "_git") as git:
+                first = automation.run_automation(path, now=now)
+                second = automation.run_automation(path, now=now)
+            self.assertEqual(first["status"], "collected")
+            self.assertEqual(second["status"], "already_attempted")
+            self.assertEqual(reader.call_count, 1)
+            git.assert_not_called()
+            publish.assert_not_called()
+            private = Path(raw["private_dir"])
+            self.assertEqual(json.loads((private/"state.json").read_text())["last_status"], "collected")
+            self.assertEqual(len(list((private/"attempts").glob("*/data.json"))), 1)
+
+    def test_completed_split_reads_need_an_independent_projection(self):
+        import copy
+        baseline = aggregate(total=1400)
+        later = aggregate(generated_at="2026-10-22T11:00:00Z", total=1450)
+        later["providers"]["codex"].update(latest_cutoff="2026-10-22T10:00:00Z",
+                                            latest_capture_completed_at="2026-10-22T10:01:00Z")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path, _ = self._private_config(root)
+            config = automation.load_config(config_path)
+            clone = root / "repo"
+            (clone / "web").mkdir(parents=True)
+            released = clone / "web/data.json"
+            staged = root / "candidate.json"
+            for actual, proposed, binding, error in (
+                (baseline, later, None, "combined_history_required"),
+                (later, aggregate(total=1500), None, "combined_history_required"),
+                (baseline, later, (aggregate(total=1300), later), "combined_parent_changed"),
+                (baseline, later, (baseline, aggregate(total=1850)), "combined_candidate_changed"),
+                (baseline, aggregate(total=1450), (baseline, aggregate(total=1850)), "combined_candidate_changed"),
+            ):
+                with self.subTest(error=error, total=actual["totals"]["total"]):
+                    released.write_text(json.dumps(actual))
+                    staged.write_text(json.dumps(proposed))
+                    options = dict(config)
+                    if binding:
+                        options["_verified_projection"] = copy.deepcopy(binding)
+                    with patch.object(automation, "_ensure_clone", return_value=clone), \
+                         patch.object(automation, "_atomic_public_copy") as copy_file, \
+                         patch.object(automation, "_git") as git, \
+                         self.assertRaisesRegex(automation.AutomationError, error):
+                        automation._publish(options, staged, time.monotonic() + 30)
+                    copy_file.assert_not_called()
+                    git.assert_not_called()
+
+    def test_checked_combined_snapshot_filters_retries_against_the_current_parent(self):
+        baseline = aggregate(total=1400)
+        proposed = aggregate(generated_at="2026-10-22T11:00:00Z", total=1450)
+        proposed["providers"]["codex"].update(latest_cutoff="2026-10-22T10:00:00Z",
+                                               latest_capture_completed_at="2026-10-22T10:01:00Z")
+        opts = {"_verified_projection": (baseline, proposed)}
+        automation._guard_combined_history(opts, proposed, baseline)
+        for parent in (None, aggregate(total=1401)):
+            with self.assertRaisesRegex(automation.AutomationError, "combined_parent_changed"):
+                automation._guard_combined_history(opts, proposed, parent)
+        with self.assertRaisesRegex(automation.AutomationError, "combined_candidate_changed"):
+            automation._guard_combined_history(opts, aggregate(total=1451), baseline)
+
+    def test_bounded_git_blob_must_not_lose_invalid_json_whitespace(self):
+        raw = "\x0b" + json.dumps(aggregate(total=1450)) + "\n"
+
+        def run(args, **kwargs):
+            if args[1] == "rev-parse":
+                return 0, "b" * 40 + "\n", ""
+            if args[2] == "-s":
+                return 0, str(len(raw.encode())), ""
+            return 0, raw, ""
+
+        with patch.object(automation, "_run_process", side_effect=run), \
+             self.assertRaisesRegex(automation.AutomationError, "staged_aggregate_changed"):
+            automation._validated_index_blob(Path("."), aggregate(total=1450), time.monotonic() + 30)
+
+    def test_only_the_validated_blob_and_revision_can_be_pushed(self):
+        for fault in ("after_path_check", "after_index_check", "after_commit",
+                      "oversized_blob", "malformed_revision", "non_json_space", "valid"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                config, _ = self._private_config(root)
+                clone = root / "repo"
+                (clone / "web").mkdir(parents=True)
+                dest = clone / "web/data.json"
+                dest.write_text(json.dumps(aggregate(total=1400)))
+                staged = root / "candidate.json"
+                staged.write_text(json.dumps(aggregate(total=1450)))
+                pushes = []
+
+                def replace(phase):
+                    if phase == fault:
+                        dest.write_text(json.dumps(aggregate(total=450)))
+
+                def git(args, **kwargs):
+                    if args[:3] == ["diff", "--cached", "--name-only"] or args[0] == "diff-tree":
+                        return "web/data.json"
+                    if args[:2] == ["cat-file", "blob"] and fault == "non_json_space":
+                        return "\x0b" + dest.read_text()
+                    if args[:2] == ["cat-file", "-s"] and fault == "oversized_blob":
+                        return "999999999"
+                    if args[:2] == ["rev-parse", "--verify"]:
+                        if args[2] == "HEAD" and fault == "malformed_revision":
+                            return "HEAD"
+                        if args[2].startswith("a" * 40 + ":") and fault == "after_commit":
+                            return "c" * 40
+                    if args[0] == "push":
+                        pushes.append(args[-1])
+                    return committed_git(args, clone)
+
+                with patch.object(automation, "_ensure_clone", return_value=clone), \
+                     patch.object(automation, "_check_selected_path", side_effect=lambda *a: replace("after_path_check")), \
+                     patch.object(automation, "_check_staged_release", side_effect=lambda *a: replace("after_index_check")), \
+                     patch.object(automation, "_git", side_effect=git):
+                    if fault == "valid":
+                        self.assertEqual(automation._publish(automation.load_config(config), staged,
+                                                           time.monotonic() + 30), "published")
+                        self.assertEqual(pushes, ["a" * 40 + ":refs/heads/main"])
+                    else:
+                        with self.assertRaisesRegex(automation.AutomationError, "staged_aggregate_changed"):
+                            automation._publish(automation.load_config(config), staged, time.monotonic() + 30)
+                        self.assertEqual(pushes, [])
+
+    def test_guard_does_not_offset_old_usage_with_new_days_or_categories(self):
+        import copy
+        baseline = aggregate(total=20)
+        automation._guard_history(aggregate(total=22), baseline)
+        for flag in ("shift", "category", "events", "older", "evidence", "zone", "stale"):
+            with self.subTest(flag=flag):
+                bigger = copy.deepcopy(aggregate(total=5000))
+                prior = copy.deepcopy(baseline)
+                row = bigger['daily'][0]
+                if flag == "shift":
+                    row["date"] = "2026-10-23"
+                elif flag == "category":
+                    row["cache_read"], row["fresh_input"] = 5000, 0
+                elif flag == "events":
+                    row["events"] = 0
+                elif flag == "older":
+                    bigger["generated_at"] = "2026-09-01T00:00:00Z"
+                elif flag == "evidence":
+                    prior["history_audit"] = {}
+                elif flag == "zone":
+                    bigger["timezone"] = "UTC"
+                elif flag == "stale":
+                    bigger['providers']['codex']['latest_cutoff'] = "2026-10-21T11:00:00Z"
+                with self.assertRaises(automation.AutomationError):
+                    automation._guard_history(bigger, prior)
+
+    def test_guard_checks_supplements_and_undated_changes(self):
+        prev = aggregate(total=13)
+        prev["supplemental_daily"] = [{"date":"2026-10-21", "total":4}]
+        with self.assertRaises(automation.AutomationError):
+            automation._guard_history(aggregate(total=14), prev)
+        same = aggregate(total=14)
+        same["supplemental_daily"] = prev["supplemental_daily"]
+        automation._guard_history(same, prev)
+        prev["providers"]["codex"]["undated_events"] = 1
+        with self.assertRaises(automation.AutomationError):
+            automation._guard_history(same, prev)
 
     def test_uncertain_push_retry_keeps_reports_for_both_remote_baselines(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1094,7 +1391,7 @@ class AutomationTests(unittest.TestCase):
                 if args[0] == "push":
                     remote[0] = candidate
                     raise automation.AutomationError("git_push_failed")
-                return ""
+                return committed_git(args, clone)
             with patch.object(automation, "_ensure_clone", side_effect=sync), \
                  patch.object(automation, "_release_guard", side_effect=lambda c, p: json.loads(p.read_text())), \
                  patch.object(automation, "_check_selected_path"), \
@@ -1134,7 +1431,7 @@ class AutomationTests(unittest.TestCase):
                     return "web/data.json"
                 if args[:2] == ["diff-tree", "--no-commit-id"]:
                     return "web/data.json"
-                return ""
+                return committed_git(args, clone)
 
             with patch.object(automation, "_git", side_effect=fake_git), \
                     patch.object(automation, "_check_committed_tree"), \
@@ -1146,7 +1443,7 @@ class AutomationTests(unittest.TestCase):
             check_path.assert_called_once()
             self.assertEqual((clone / "web/data.json").read_text(), staged.read_text())
             self.assertIn(("add", "--", "web/data.json"), calls)
-            self.assertIn(("push", "origin", "HEAD:refs/heads/main"), calls)
+            self.assertIn(("push", "origin", "a" * 40 + ":refs/heads/main"), calls)
             self.assertFalse(any("SECRET" in " ".join(call) for call in calls))
 
     def test_generated_at_only_change_does_not_commit_or_push(self):
@@ -1224,7 +1521,7 @@ class AutomationTests(unittest.TestCase):
                     pushes += 1
                     if pushes == 1:
                         raise automation.AutomationError("git_operation_failed")
-                return ""
+                return committed_git(args, clone)
 
             def fake_process(arguments, *, cwd, deadline, env=None, pass_fds=()):
                 nonlocal clones
