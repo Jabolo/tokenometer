@@ -594,3 +594,210 @@ test('a completed attempt alone does not establish a successful source read',()=
     }
   }
 });
+
+// Synthetic report and clock, independent of the dates in the shipping export.
+const reportNow='2026-12-27T15:45:00.250Z';
+const recentRead='2026-12-27T14:12:34.123401Z';
+function readAt(stamp){
+  return {latest_cutoff:stamp,last_successful_cutoff:stamp};
+}
+function readFixture(codex={},antigravity={}){
+  const payload=boundaryPayload();
+  payload.timezone='UTC';
+  payload.generated_at=reportNow;
+  for(const [name,changes] of Object.entries({codex,antigravity})){
+    const source=Object.assign(payload.providers[name],readAt(recentRead),
+      {latest_capture_completed_at:reportNow},changes);
+    payload.quality.source_errors+=source.source_errors;
+    if(source.coverage_status!=='qualified'||source.execution_status!=='complete'||source.source_errors)
+      payload.quality.coverage_status='partial';
+  }
+  return payload;
+}
+function fixedView(payload){
+  const app=runtime(payload,undefined,'UTC');
+  app.context.nowMs=Date.parse(reportNow);
+  app.run('Date=class extends Date {static now(){return nowMs} constructor(...args){super(...(args.length?args:[nowMs]))}}');
+  assert.equal(app.run('validPayload(data)===data'),true);
+  function show(selection){
+    app.context.selection=selection;
+    app.run('platform=selection;renderFreshness()');
+    const summary=app.node('read-summary'),coverage=app.node('coverage-label');
+    return {warning:summary.attributes['data-warning'],text:summary.textContent,
+      coverage:coverage.textContent,detail:app.node('collected-label').textContent,
+      local:{...app.node('local-read-time')},parts:app.node('total-components').textContent};
+  }
+  return {app,show};
+}
+
+for(const [age,stamp,warn] of [
+  ['36h minus 1 microsecond','2026-12-26T03:45:00.250001Z',false],
+  ['exactly 36h','2026-12-26T03:45:00.250000Z',false],
+  ['36h plus 1 microsecond','2026-12-26T03:45:00.249999Z',true],
+  ['40h','2026-12-25T23:45:00.250Z',true],
+  ['48h','2026-12-25T15:45:00.250Z',true],
+  ['over 48h','2026-12-25T15:45:00.249Z',true],
+]){
+  test('age warning follows the selected successful read at '+age,()=>{
+    const {show}=fixedView(readFixture({},readAt(stamp)));
+    assert.equal(show('codex').warning,'false');
+    assert.equal(show('antigravity').warning,String(warn));
+    const both=show('all');
+    assert.equal(both.warning,String(warn));
+    assert.equal(/\bstale\b/i.test(both.text),warn);
+    assert.equal(/\bstale\b/i.test(show('antigravity').text),warn);
+    assert.doesNotMatch(show('codex').text,/\bstale\b/i);
+    assert.match(both.detail,/Codex.*14:12:34\.123401/);
+    assert.ok(both.detail.split('\n').some(line=>/Antigravity/.test(line)&&line.includes(stamp.slice(11,19))));
+    assert.doesNotMatch(both.coverage,/partial/i);
+    assert.equal(show('codex').warning,'false');
+  });
+}
+test('crossing 36h on a freshness tick changes age independently of partial history',()=>{
+  const {app,show}=fixedView(readFixture({...readAt('2026-12-26T03:45:00.25Z'),coverage_status:'partial'}));
+  const view=show('codex');
+  assert.equal(view.warning,'false');
+  assert.match(view.coverage,/partial/i);
+  app.context.nowMs++;
+  app.tickFreshness();
+  assert.equal(app.node('read-summary').attributes['data-warning'],'true');
+  assert.match(app.node('read-summary').textContent,/\bstale\b/i);
+  assert.equal(app.node('coverage-label').textContent,view.coverage);
+  assert.equal(app.node('collected-label').textContent,view.detail);
+});
+
+test('fresh partial coverage is visible before expanding details and follows the selected tool',()=>{
+  const {app,show}=fixedView(readFixture({coverage_status:'partial'}));
+  const html=fs.readFileSync(path.join(root,'web/index.html'),'utf8');
+  const collapsed=html.replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi,'');
+  assert.match(collapsed,/<[^>]*\bid=["']coverage-label["'][^>]*>/i);
+  for(const name of ['all','codex','antigravity','all']){
+    const view=show(name);
+    assert.equal(view.warning,'false');
+    assert.ok(!app.node('coverage-label').hidden);
+    if(name==='antigravity')assert.doesNotMatch(view.coverage,/partial/i);
+    else {
+      assert.match(view.coverage,/partial (history|coverage|data)/i);
+      assert.doesNotMatch(view.coverage,/stale|older|ago|cache|machines?|devices?/i);
+    }
+  }
+});
+
+test('a later attempt within one millisecond leaves the precise earlier success in place',()=>{
+  const {show}=fixedView(readFixture({latest_cutoff:'2026-12-27T14:12:34.123402Z'},
+    readAt('2026-12-27T14:12:34.1234Z')));
+  const mixed=show('all');
+  assert.equal(mixed.warning,'true');
+  assert.match(mixed.text,/Codex.*newer attempt/i);
+  assert.match(mixed.text,/Codex.*14:12:34\.123401.*Antigravity.*14:12:34\.1234/);
+  assert.doesNotMatch(mixed.text,/123402/);
+  assert.match(mixed.detail,/Codex.*newer attempt.*14:12:34\.123402.*success.*14:12:34\.123401/i);
+  assert.equal(show('antigravity').warning,'false');
+  assert.equal(show('codex').warning,'true');
+});
+
+for(const [issue,changes,reason] of [
+  ['missing success',{last_successful_cutoff:null},/no successful read/i],
+  ['missing diagnostics and reads',{execution_status:'unknown',coverage_status:'unknown',...readAt(null),
+    latest_capture_completed_at:null},/no successful read/i],
+  ['future success',readAt('2026-12-27T15:45:00.251Z'),/future/i],
+]){
+  test(issue+' clears the visitor clock without losing the other successful read',()=>{
+    const {show}=fixedView(readFixture({},changes));
+    assert.equal(show('codex').local.hidden,false);
+    const mixed=show('all');
+    assert.match(mixed.text,/Codex.*14:12/);
+    assert.match(mixed.detail,/Codex.*14:12:34\.123401/);
+    assert.match(mixed.detail.split('\n').find(line=>/Antigravity/.test(line)),reason);
+    for(const view of [mixed,show('antigravity')]){
+      assert.match(view.text,reason);
+      assert.equal(view.warning,'true');
+      assert.equal(view.local.hidden,true);
+      assert.equal(view.local.textContent,'');
+    }
+    assert.equal(show('codex').warning,'false');
+  });
+}
+
+test('a partial read with a source error keeps its older success alongside a valid daily supplement',()=>{
+  const payload=readFixture({},{execution_status:'partial',coverage_status:'partial',source_errors:1,
+    last_successful_cutoff:'2026-12-25T11:22:33.456789Z'});
+  payload.supplemental_daily=[{date:'2026-03-28',total:73}];
+  const {app,show}=fixedView(payload);
+  const mixed=show('all');
+  assert.equal(mixed.warning,'true');
+  assert.match(mixed.detail,/Antigravity.*partial.*14:12:34\.123401.*error.*success.*11:22:33\.456789/i);
+  assert.match(mixed.local.textContent,/11:22:33/);
+  assert.match(mixed.parts,/Codex.*report.*73/i);
+  assert.match(mixed.parts,/Total\s+75\b/i);
+  assert.equal(app.run('selectedTotals().cache_read'),0);
+  assert.equal(app.run('dailyRows().get("2026-03-28").total'),73);
+  const other=show('antigravity');
+  assert.doesNotMatch(other.parts,/report|73/i);
+  assert.equal(app.run('dailyRows().has("2026-03-28")'),false);
+  assert.equal(show('codex').warning,'false');
+  assert.equal(app.run('selectedTotals().total'),74);
+});
+
+test('invalid and failed reloads preserve the last valid read and daily report',async()=>{
+  const good=readFixture();
+  good.supplemental_daily=[{date:'2026-03-28',total:73}];
+  const {app,show}=fixedView(good);
+  const before=show('all');
+  for(const mutate of [
+    p=>{p.providers.codex.last_successful_cutoff=null;},
+    p=>{p.supplemental_daily[0].date='2026-03-29';},
+    p=>{p.providers.codex.source_errors=p.quality.source_errors=1;p.quality.coverage_status='partial';},
+    null,
+  ]){
+    const bad=structuredClone(good);
+    if(mutate){
+      mutate(bad);
+      app.context.bad=bad;
+      assert.throws(()=>app.run('validPayload(bad)'),/Invalid aggregate/);
+    }
+    app.context.fetch=async()=>({ok:!!mutate,json:async()=>bad});
+    await app.run('load()');
+    assert.equal(app.node('load-state').hidden,false);
+    assert.match(app.node('load-state').textContent,/previous|reload|try again/i);
+    assert.equal(app.node('read-summary').textContent,before.text);
+    assert.equal(app.node('total-components').textContent,before.parts);
+    assert.equal(app.run('selectedTotals().total'),75);
+  }
+});
+
+// Check the meaning and placement of the disclosures, allowing different wording.
+function disclosureText(){
+  const {app,show}=fixedView(readFixture({coverage_status:'partial'}));
+  const view=show('all');
+  const html=fs.readFileSync(path.join(root,'web/index.html'),'utf8').replace(/<!--[\s\S]*?-->/g,'');
+  const text=markup=>markup.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim();
+  const details=[];
+  const front=html.replace(/<details\b([^>]*)>([\s\S]*?)<\/details>/gi,(_,attrs,body)=>{
+    if(/\bopen\b/i.test(attrs))return body;
+    const summary=body.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/i)?.[0]||'';
+    const copy=body.replace(summary,'').replace(/<[^>]*\bid=["']([^"']+)["'][^>]*>/gi,
+      (tag,id)=>tag+' '+(app.node(id).hidden?'':app.node(id).textContent||''));
+    details.push(text(copy));
+    return summary;
+  });
+  return {details,front:text(front)+' '+view.coverage+' '+view.text};
+}
+test('details explain differences in individual source times and possible missing sources',()=>{
+  const {details,front}=disclosureText();
+  const source=/\b(sources?|machines?|devices?|computers?|systems?)\b/i;
+  const varied=/differ|vary|varies|older|earlier|other times|not.*same time/i;
+  const missing=/miss|exclud|absent|omit|unavailable|left out|not (?:be )?(?:included|covered|read|appear)|lack/i;
+  assert.ok(details.some(copy=>source.test(copy)&&varied.test(copy)&&missing.test(copy)),
+    'Explain differing read times and missing sources inside details');
+  assert.doesNotMatch(front,/machines?|devices?|missing sources?|sources? (?:can|may) /i);
+});
+test('details qualify zero cache reads and preserve the daily category caveat',()=>{
+  const {details,front}=disclosureText();
+  const zero=/\b(?:zero|0)\b/i;
+  const unknown=/unreported|unknown|unavailable|missing|no .{0,40}(?:report|data|counter)|not .{0,24}(?:report|record|provid)|n['’]t .{0,20}(?:report|record|provid)/i;
+  assert.ok(details.some(copy=>/cache|reused context/i.test(copy)&&zero.test(copy)&&unknown.test(copy)),
+    'Explain that zero can mean unreported cache reads inside details');
+  assert.ok(details.some(copy=>/daily reports?.{0,70}(?:categor|breakdown)/i.test(copy)));
+  assert.doesNotMatch(front,/\bcache\b|reused context/i);
+});
