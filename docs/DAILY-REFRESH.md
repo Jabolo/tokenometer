@@ -1,5 +1,25 @@
 # Daily private refresh and aggregate publication
 
+## Did today's readings reach the website?
+
+For a deployment combining several devices, start with the live page. Select each provider and check **Last successful read**. An attempt can be newer than the last good read. Use the same calendar day in the reporting time zone for all devices. The daily chart keeps its own labelled time zone.
+
+| Step | Evidence to check |
+| --- | --- |
+| Read | Every expected device and provider completed a fresh read without source errors. Compare the configured folders with the active sources, including separate tool homes. A missing source leaves coverage unknown. |
+| Transfer | Match each contributor's saved capture to the receiver's acknowledgement. Keep unconfirmed records for recovery. |
+| Combine | Count each native response once across devices and tools. Keep uncertain entries separate and preserve their identities across runs. Replaying a verified batch must add nothing. |
+| Publish | Verify the proposed aggregate against the accepted history and the current repository revision. Confirm that the upload and production verification steps actually ran for the intended commit. |
+| Check | Compare the served `data.json` byte for byte with the accepted release. Match the displayed total, including eligible supplements, and both provider read times. |
+
+An unchanged total can be correct after fresh reads. A new export time, a successful transfer or a skipped upload cannot establish delivery. If a check fails, keep the last verified release and its original dates. Start recovery at the first missing piece of evidence. Check for any earlier write before retrying.
+
+A contributor needs to be online to send new local history. Once the receiver has verified that handoff, the combined publisher can work independently. Its integration must be configured and tested separately. The scheduled deployment recovery workflow only checks the repository's existing revision. It cannot collect new local readings.
+
+Keep private records, paths, receipts and operational logs outside the repository. Publish only the validated aggregate. See [device roles](#device-roles-and-continuity) and the [publishing guide](PUBLISHING.md).
+
+## Local collection schedule
+
 The optional macOS LaunchAgent checks at 09:15 in the Mac's system timezone, every 15 minutes, and once when the user logs in. Set the Mac system timezone to Europe/Warsaw before installation; the installer checks this and never changes it. The runner returns before collection until 09:15 Warsaw time. A private local-day marker permits at most three collection attempts per Warsaw calendar day, with at least 15 minutes between failed attempts. A manual `--retry-now` invocation can bypass only that cooldown; the lock, daily cap, due time, and same-day success guard still apply. A publisher finishes the day with `published` or `unchanged`. A contributor finishes local capture with `collected`. Transfer and delivery each require their own receipt. Legacy same-day state without an attempt count consumes one attempt when upgraded. A stale `running` marker is recovered as interrupted only after the exclusive lock is acquired.
 
 Each collection attempt gets the configured overall runtime limit. After aggregate validation, that attempt allows up to two publication attempts using the same private aggregate, with one cancellable five-second wait after an eligible Git clone, fetch, or push failure. It never repeats collection inside that publication retry. Failed captures are kept under `.local/daily-refresh/attempts/`; after the daily cap, collection waits for the next local day.
